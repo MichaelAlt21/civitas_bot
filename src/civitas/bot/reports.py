@@ -14,7 +14,8 @@ import discord
 from discord import app_commands
 
 from .controls import Actions
-from .graphics import artwork, attach_image, treasury as treasury_chart
+from .finance_art import treasury as treasury_chart
+from .graphics import artwork, attach_image
 from .localization import command_description, message
 
 from .responses import navigation, proportion_bar, via_menu

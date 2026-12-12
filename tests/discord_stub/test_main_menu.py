@@ -19,6 +19,7 @@ from civitas.bot.localization import message
 from civitas.bot import admin, appeals, assets, court, government, jobs, law, market, private_jobs
 from civitas.bot import graphics, prosecutor, receipts, reports, treasury
 from civitas.bot.city_art import atlas
+from civitas.bot.finance_art import treasury as treasury_chart
 from civitas.bot.client import create_bot
 from civitas.bot.menu import MainMenu
 from civitas.bot.menu_forms import CommandForm
@@ -217,7 +218,7 @@ async def test_documents_and_graphs_support_long_unicode_names_and_flat_balances
             graphics.document(language, "asset", 24, "Длинное название" * 7, [("Код", "Пример")], b"bad avatar"),
             graphics.government(language, [("Судья", graphics.Portrait("Alice"))],
                                 [(1, graphics.Portrait("Анна")), (2, None), (3, graphics.Portrait("Art"))]),
-            graphics.treasury(language, report, "₵"),
+            treasury_chart(language, report, "₵"),
         ):
             image = Image.open(BytesIO(data))
             assert image.format == "PNG" and image.size[0] == 1080

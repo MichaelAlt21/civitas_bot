@@ -1,5 +1,7 @@
 """Guild-scoped Discord commands for a citizen's private wallet."""
 
+from functools import partial
+
 import discord
 from discord import app_commands
 
@@ -7,10 +9,11 @@ from civitas.app.citizens import CitizenshipAccessError
 from civitas.app.wallet import WalletError, WalletService
 from civitas.domain.ledger import LedgerError
 
-from .confirmation import OperationConfirmation
+from .confirmation import OperationConfirmation, OperationResult
 from .controls import Actions
+from .finance_art import wallet_card
 from .graphics import cards_enabled
-from .responses import navigation, send_private_lines
+from .responses import send_private_lines
 from .localization import command_description, message, transaction_label
 from .menu_forms import CommandForm
 
@@ -24,17 +27,6 @@ def _error_reply(
     if isinstance(error, CitizenshipAccessError):
         return message(locale, f"access.{error.reason.value}")
     return message(locale, f"wallet.error.{error.reason.value}")
-
-
-class _HistoryButton(discord.ui.View):
-    def __init__(self, locale, show_history):
-        super().__init__(timeout=600)
-        self.show_history = show_history
-        self.history.label = message(locale, "wallet.history.button")
-
-    @discord.ui.button(style=discord.ButtonStyle.secondary)
-    async def history(self, interaction, button):
-        await self.show_history(interaction)
 
 
 def add_wallet_commands(
@@ -56,19 +48,21 @@ def add_wallet_commands(
         except _WALLET_ERRORS as error:
             await interaction.followup.send(_error_reply(locale, error), ephemeral=True)
             return
-        embed = discord.Embed(
-            title=message(locale, "wallet.balance.title"), description=f"**{amount} {currency_symbol}**",
-            colour=discord.Colour.teal(),
-        )
-        view = _HistoryButton(locale, history.callback)
-        if cards_enabled(interaction):
-            async def new_transfer(click):
-                await click.response.send_modal(CommandForm(click, transfer, transfer.callback))
 
-            button = discord.ui.Button(label=message(locale, "menu.transfer"), style=discord.ButtonStyle.primary)
-            button.callback = new_transfer
-            view.add_item(button)
-        await interaction.followup.send(embed=embed, view=navigation(interaction, view), ephemeral=True)
+        async def new_transfer(click):
+            await click.response.send_modal(CommandForm(click, transfer, transfer.callback))
+
+        view = Actions(interaction)
+        view.button("wallet.history.button", history.callback)
+        view.button("menu.transfer", new_transfer, style=discord.ButtonStyle.primary)
+        title = message(locale, "wallet.balance.title")
+        text = f"**{amount} {currency_symbol}**"
+        if not cards_enabled(interaction):
+            text = f"{title} · {text}"
+        await send_private_lines(
+            interaction, text, title=title, view=view, color=0x53BBA2,
+            draw=partial(wallet_card, locale, interaction.user.display_name, amount, currency_symbol),
+        )
 
     @wallet.command(name="history", description=command_description("wallet.history"))
     async def history(interaction: discord.Interaction) -> None:
@@ -88,7 +82,7 @@ def add_wallet_commands(
                 reply = "\n".join([f"**{message(locale, 'wallet.history.title')}**", *lines])
             else:
                 reply = message(locale, "wallet.history.empty")
-            if cards_enabled(interaction):
+            if cards_enabled(interaction) or wallet.get_command("receipt"):
                 view = Actions(interaction)
                 receipt = wallet.get_command("receipt")
                 if receipt:
@@ -121,16 +115,23 @@ def add_wallet_commands(
         amount_label = f"{amount} {currency_symbol}"
         recipient_label = f"<@{recipient.id}>"
 
-        async def commit(click: discord.Interaction, idempotency_key: str) -> str:
+        async def commit(click: discord.Interaction, idempotency_key: str) -> str | OperationResult:
             try:
-                await wallet_service.transfer(
+                result = await wallet_service.transfer(
                     click.guild_id, click.user.id, recipient.id, amount, idempotency_key=idempotency_key
                 )
             except _WALLET_ERRORS as error:
                 return _error_reply(click.locale, error)
-            return message(
+            text = message(
                 click.locale, "wallet.transfer.done", amount=amount_label, recipient=recipient_label
             )
+            receipt = wallet.get_command("receipt")
+            if not receipt:
+                return text
+            view = Actions(click)
+            view.button("bank.open_receipt", partial(receipt.callback, transaction_id=result.transaction_id))
+            view.button("ui.balance", balance.callback)
+            return OperationResult(text, view)
 
         confirmation = OperationConfirmation(
             guild_id=guild_scope.id,

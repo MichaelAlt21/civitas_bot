@@ -4,7 +4,6 @@ import asyncio
 import logging
 import math
 import os
-from datetime import timedelta
 from io import BytesIO
 
 import discord
@@ -273,44 +272,6 @@ def ruling(locale, number, title, kind, when, rows):
     d.rectangle((25, height-78, 1054, height-25), fill=red)
     sheet.text(52, height-53, "C I V I T A S", 19, paper, style="bold")
     sheet.text(1023, height-53, when, 21, paper, style="mono", anchor="rm")
-    return sheet.png()
-
-
-def treasury(locale, report, symbol):
-    start, end = report.window.starts_at, report.as_of
-    def label(key):
-        if locale is not None:
-            return message(locale, key)
-        return f"{message('ru', key)} / {message('en', key)}"
-
-    sheet = Sheet(658, label("art.report"), f"{start:%d.%m.%Y}  —  {end:%d.%m.%Y}")
-    d = sheet.pen
-    delta = report.total_income - report.total_expenses
-    sheet.text(50, 211, f"{report.closing_balance:,} {symbol}".replace(",", " "), 50, WHITE, style="bold", width=655)
-    sheet.text(1030, 208, f"{delta:+d} {symbol}", 38, MINT if delta >= 0 else CORAL, anchor="rm", width=305)
-    values = (report.opening_balance, *report.daily_balances) if report.daily_balances else (
-        report.opening_balance, report.closing_balance,
-    )
-    times = [start] + [start + timedelta(days=i) for i in range(1, len(values)-1)] + [end]
-    low, high = min(values), max(values)
-    for y in range(307, 483, 43):
-        d.line((84, y, 994, y), RULE)
-    points = [(84 + i * 910 // (len(values)-1), 391 if low == high else 465 - (v-low) * 159 // (high-low))
-              for i, v in enumerate(values)]
-    d.polygon([*points, (994, 481), (84, 481)], fill="#15454D")
-    d.line(points, MINT, width=5, joint="curve")
-    for i, (x, y) in enumerate(points):
-        d.ellipse((x-8, y-8, x+8, y+8), fill=NAVY, outline=MINT, width=4)
-        label_width = min(61, 9 + len(str(values[i])) * 7)
-        d.rounded_rectangle((x-label_width, y-44, x+label_width, y-14), 6, fill=NAVY)
-        sheet.text(x, y-29, values[i], 23, WHITE, anchor="mm", style="mono", width=119)
-        date = times[i].strftime("%d.%m")
-        sheet.text(x, 511, date, 21, ICE, anchor="mm", style="mono")
-        if i == len(points)-1 and (end.hour or end.minute or times[i].date() == times[i-1].date()):
-            sheet.text(x, 540, f"{end:%H:%M} UTC", 16, ICE, style="mono", anchor="mm")
-    d.line((50, 564, 1030, 564), RULE)
-    for x, kind, value, colour in ((50, "income", report.total_income, MINT), (550, "expenses", report.total_expenses, CORAL)):
-        sheet.text(x, 602, f"{label('card.' + kind)}   {value} {symbol}", 26, colour, style="bold", width=475)
     return sheet.png()
 
 

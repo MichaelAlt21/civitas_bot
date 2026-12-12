@@ -1,11 +1,14 @@
 from datetime import UTC, date, datetime
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
 import discord
 import pytest
 from discord import app_commands
+from PIL import Image
 
+from civitas.bot.finance_art import treasury
 from civitas.bot.reports import _send_report, add_report_commands
 
 GUILD_ID = 101
@@ -26,6 +29,30 @@ def _sample_report():
         budget_articles=(SimpleNamespace(code="state_contracts", cap=250, spent=30, reserved=30),),
         private_evidence="SECRET: private proof, citizen and account IDs",
     )
+
+
+@pytest.mark.parametrize("locale", ["ru", "en", None])
+def test_treasury_graph_uses_only_aggregates_and_separates_reserved_budget(locale):
+    report = _sample_report()
+    original = treasury(locale, report, "₵")
+    report.private_evidence = "Unrelated private content"
+    assert original == treasury(locale, report, "₵")
+    report.budget_articles[0].reserved = 0
+    with Image.open(BytesIO(original)) as full, Image.open(BytesIO(treasury(locale, report, "₵"))) as reduced:
+        assert full.crop((0, 0, 1080, 600)).tobytes() == reduced.crop((0, 0, 1080, 600)).tobytes()
+        assert full.crop((62, 702, 1018, 713)).tobytes() != reduced.crop((62, 702, 1018, 713)).tobytes()
+
+
+@pytest.mark.parametrize("limit", [None, 0, 800])
+def test_treasury_graph_handles_historical_snapshot_without_daily_series(limit):
+    report = _sample_report()
+    report.budget_limit = limit
+    report.budget_articles = ()
+    report.daily_balances = ()
+    report.opening_balance = 2**63 - 1
+    report.closing_balance = 0
+    with Image.open(BytesIO(treasury(None, report, "CP"))) as chart:
+        assert chart.size == (1080, 619 if limit is None else 766)
 
 
 def _report_command(service, *, has_existing_treasury):

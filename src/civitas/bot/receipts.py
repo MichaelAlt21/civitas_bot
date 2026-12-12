@@ -4,6 +4,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from functools import partial
 from hashlib import blake2s
 
 import discord
@@ -13,6 +14,8 @@ from civitas.app.citizens import CitizenshipAccessError
 from civitas.app.receipts import ReceiptService, ReceiptUndeliverable
 from civitas.domain.receipts import ReceiptDelivery
 
+from .controls import Actions
+from .finance_art import receipt_card
 from .responses import send_private_lines
 from .localization import command_description, language_for_locale, message, transaction_label
 
@@ -49,6 +52,7 @@ def add_receipt_commands(
     async def receipt_detail(interaction: discord.Interaction, transaction_id: app_commands.Range[int, 1]) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
         locale = interaction.locale
+        draw = view = None
         try:
             receipt = await service.get_receipt(interaction.guild_id, interaction.user.id, transaction_id)
         except CitizenshipAccessError as error:
@@ -63,7 +67,12 @@ def add_receipt_commands(
                 )
                 label = transaction_label(locale, receipt.kind, receipt.delta)
                 reply = f"{reference}\n{label}: {receipt.delta:+d} {currency_symbol}"
-        await send_private_lines(interaction, reply, title=message(locale, "wallet.receipts.title"))
+                draw = partial(receipt_card, locale, receipt, currency_symbol)
+                view = Actions(interaction)
+                for name, key in (("history", "wallet.history.button"), ("balance", "ui.balance")):
+                    if command := wallet.get_command(name):
+                        view.button(key, command.callback)
+        await send_private_lines(interaction, reply, title=message(locale, "wallet.receipts.title"), draw=draw, view=view)
 
 
 async def _send_receipt(client: discord.Client, receipt: ReceiptDelivery) -> int:

@@ -2,6 +2,7 @@
 
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from uuid import uuid4
 
 import discord
@@ -14,6 +15,12 @@ logger = logging.getLogger(__name__)
 _NO_MENTIONS = discord.AllowedMentions.none()
 
 
+@dataclass(frozen=True)
+class OperationResult:
+    text: str
+    view: discord.ui.View
+
+
 class OperationConfirmation(discord.ui.View):
     def __init__(
         self,
@@ -21,7 +28,7 @@ class OperationConfirmation(discord.ui.View):
         guild_id: int,
         actor_id: int,
         locale: discord.Locale,
-        commit: Callable[[discord.Interaction, str], Awaitable[str]],
+        commit: Callable[[discord.Interaction, str], Awaitable[str | OperationResult]],
         message_prefix: str = "confirmation",
     ) -> None:
         super().__init__(timeout=120)
@@ -84,8 +91,11 @@ class OperationConfirmation(discord.ui.View):
             await interaction.response.defer()
             self._submitted = True
             reply = await self._commit(interaction, self._idempotency_key)
+            view = None
+            if isinstance(reply, OperationResult):
+                reply, view = reply.text, reply.view
             await interaction.edit_original_response(
-                **self._body(reply), view=navigation(interaction), allowed_mentions=_NO_MENTIONS,
+                **self._body(reply), view=navigation(interaction, view), allowed_mentions=_NO_MENTIONS,
             )
             self.stop()
         finally:

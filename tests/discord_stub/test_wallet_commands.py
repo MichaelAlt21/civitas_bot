@@ -8,9 +8,12 @@ import pytest
 from discord import app_commands
 
 from civitas.app.wallet import WalletService
+from civitas.bot.finance_art import receipt_card
 from civitas.bot.localization import CommandTranslator
+from civitas.bot.receipts import add_receipt_commands
 from civitas.bot.wallet import add_wallet_commands
-from civitas.domain.ledger import HistoryEntry, LedgerError, LedgerErrorReason, TransactionKind
+from civitas.domain.ledger import HistoryEntry, LedgerError, LedgerErrorReason, PostResult, TransactionKind
+from civitas.domain.receipts import ReceiptDetails
 
 GUILD_ID = 123
 SENDER_ID = 456
@@ -31,7 +34,7 @@ def interaction(*, locale=discord.Locale.russian, user_id=SENDER_ID, guild_id=GU
     return SimpleNamespace(
         locale=locale,
         guild_id=guild_id,
-        user=SimpleNamespace(id=user_id),
+        user=SimpleNamespace(id=user_id, display_name="Alex"),
         response=SimpleNamespace(
             defer=AsyncMock(),
             edit_message=AsyncMock(),
@@ -68,6 +71,7 @@ async def test_wallet_balance_is_private_and_uses_request_actor(wallet_commands)
     service, _, wallet = wallet_commands
     service.balance.return_value = 250
     command = interaction(locale=discord.Locale.german)
+    command.app_permissions = discord.Permissions(embed_links=True, attach_files=True)
 
     await wallet.get_command("balance").callback(command)
 
@@ -75,12 +79,65 @@ async def test_wallet_balance_is_private_and_uses_request_actor(wallet_commands)
     service.balance.assert_awaited_once_with(GUILD_ID, SENDER_ID)
     payload = command.followup.send.await_args.kwargs
     assert payload["ephemeral"] and payload["embed"].description == "**250 CP**"
-    assert payload["view"].history.label == "Transaction history"
+    assert payload["file"].filename == "civitas.png"
+    history = next(b for b in payload["view"].children if b.label == "Transaction history")
     click = interaction(locale=discord.Locale.german)
     service.history.return_value = ()
-    await payload["view"].history.callback(click)
+    await history.callback(click)
     service.history.assert_awaited_once_with(GUILD_ID, SENDER_ID)
     assert click.followup.send.await_args.kwargs["ephemeral"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("embeds", [True, False])
+async def test_wallet_without_files_keeps_private_amount_and_shortcuts(wallet_commands, embeds):
+    service, _, wallet = wallet_commands
+    service.balance.return_value = 0
+    command = interaction()
+    command.app_permissions = discord.Permissions(embed_links=embeds, attach_files=False)
+    await wallet.get_command("balance").callback(command)
+    reply = command.followup.send.await_args
+    assert reply.kwargs["ephemeral"] and "file" not in reply.kwargs
+    assert "0 CP" in (reply.kwargs["embed"].description if embeds else reply.args[0])
+    assert len(reply.kwargs["view"].children) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("created", [True, False])
+async def test_confirmed_transfer_opens_exact_receipt_without_another_post(wallet_commands, created):
+    service, tree, wallet = wallet_commands
+    receipts = AsyncMock()
+    add_receipt_commands(tree, guild_scope=discord.Object(id=GUILD_ID), service=receipts, currency_symbol="CP")
+    service.transfer.return_value = PostResult(967, created)
+    record = ReceiptDetails(967, -42, TransactionKind.TRANSFER, datetime(2026, 12, 12, 10, tzinfo=UTC))
+    receipts.get_receipt.return_value = record
+    view = await open_transfer(wallet, interaction())
+    click = interaction()
+    await view.confirm.callback(click)
+    actions = click.edit_original_response.await_args.kwargs["view"]
+    assert not await actions.interaction_check(interaction(user_id=RECIPIENT_ID))
+    receipts.get_receipt.assert_not_awaited()
+    request = interaction()
+    request.app_permissions = discord.Permissions(embed_links=True, attach_files=True)
+    await next(b for b in actions.children if b.label == "Открыть квитанцию").callback(request)
+    receipts.get_receipt.assert_awaited_once_with(GUILD_ID, SENDER_ID, 967)
+    payload = request.followup.send.await_args.kwargs
+    assert payload["ephemeral"] and "-42 CP" in payload["embed"].description
+    assert payload["file"].fp.read() == receipt_card(request.locale, record, "CP")
+    service.transfer.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_failed_transfer_has_no_receipt_action(wallet_commands):
+    service, tree, wallet = wallet_commands
+    receipts = AsyncMock()
+    add_receipt_commands(tree, guild_scope=discord.Object(id=GUILD_ID), service=receipts)
+    service.transfer.side_effect = LedgerError(LedgerErrorReason.INSUFFICIENT_FUNDS)
+    view = await open_transfer(wallet, interaction())
+    request = interaction()
+    await view.confirm.callback(request)
+    assert request.edit_original_response.await_args.kwargs["view"] is None
+    receipts.get_receipt.assert_not_awaited()
 
 
 @pytest.mark.asyncio

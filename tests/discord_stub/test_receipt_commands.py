@@ -90,6 +90,17 @@ async def test_receipt_detail_checks_actor_and_returns_signed_amount_privately(c
 
 
 @pytest.mark.asyncio
+async def test_receipt_denial_never_attaches_an_image(commands):
+    service, _, wallet = commands
+    service.get_receipt.return_value = None
+    invocation = interaction()
+    invocation.app_permissions = discord.Permissions(embed_links=True, attach_files=True)
+    await wallet.get_command("receipt").callback(invocation, 2)
+    payload = invocation.followup.send.await_args.kwargs
+    assert payload["ephemeral"] and "file" not in payload and "view" not in payload
+
+
+@pytest.mark.asyncio
 async def test_receipt_detail_hides_missing_or_inaccessible_transaction(commands):
     service, _, wallet = commands
     service.get_receipt.side_effect = [None, CitizenshipAccessError(AccessDeniedReason.WRONG_GUILD)]
