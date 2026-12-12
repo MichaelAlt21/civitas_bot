@@ -56,6 +56,8 @@ async def test_bot_bootstrap_wires_enabled_modules_without_discord(pg_engine, mo
 
     async def start_without_network(bot, token):
         assert token == "test-token"
+        assert (await bot.agenda_service.load(101, 901)).diagnostics is not None
+        assert (await bot.agenda_service.load(101, 201)).diagnostics is None
         monkeypatch.setattr(bot.tree, "sync", sync)
         await bot.setup_hook()
         assert bot.intents.guilds
@@ -113,7 +115,7 @@ async def test_bot_bootstrap_wires_enabled_modules_without_discord(pg_engine, mo
 
     assert command_names == {
         "start", "citizen", "profile", "wallet", "jobs", "company", "market", "work", "assets", "treasury", "contracts",
-        "government", "election", "court", "law", "decree", "prosecutor", "help", "admin",
+        "government", "election", "court", "law", "decree", "prosecutor", "help", "menu", "admin",
     }
     assert sync.await_count == 1
     async with pg_engine.connect() as connection:

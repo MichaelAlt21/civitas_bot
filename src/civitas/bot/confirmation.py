@@ -6,7 +6,9 @@ from uuid import uuid4
 
 import discord
 
+from .graphics import cards_enabled
 from .localization import message
+from .responses import navigation
 
 logger = logging.getLogger(__name__)
 _NO_MENTIONS = discord.AllowedMentions.none()
@@ -29,6 +31,7 @@ class OperationConfirmation(discord.ui.View):
         self._commit = commit
         self._message_prefix = message_prefix
         self._idempotency_key = uuid4().hex
+        self._cards = False
         self._processing = False
         self._submitted = False
         self._prompt: discord.InteractionMessage | None = None
@@ -38,9 +41,16 @@ class OperationConfirmation(discord.ui.View):
     def _message(self, locale: discord.Locale, suffix: str) -> str:
         return message(locale, f"{self._message_prefix}.{suffix}")
 
+    def _body(self, text: str, *, prompt=False) -> dict:
+        if not self._cards:
+            return {"content": text}
+        title = message(self._locale, "art.setup" if prompt else "art.result")
+        return {"embed": discord.Embed(title=title, description=text, colour=0xD9B66F if prompt else 0x5794BB)}
+
     async def show(self, interaction: discord.Interaction, prompt: str) -> None:
+        self._cards = cards_enabled(interaction)
         self._prompt = await interaction.edit_original_response(
-            content=prompt,
+            **self._body(prompt, prompt=True),
             view=self,
             allowed_mentions=_NO_MENTIONS,
         )
@@ -74,7 +84,9 @@ class OperationConfirmation(discord.ui.View):
             await interaction.response.defer()
             self._submitted = True
             reply = await self._commit(interaction, self._idempotency_key)
-            await interaction.edit_original_response(content=reply, view=None, allowed_mentions=_NO_MENTIONS)
+            await interaction.edit_original_response(
+                **self._body(reply), view=navigation(interaction), allowed_mentions=_NO_MENTIONS,
+            )
             self.stop()
         finally:
             self._processing = False
@@ -85,7 +97,7 @@ class OperationConfirmation(discord.ui.View):
             return
         try:
             await interaction.response.edit_message(
-                content=self._message(interaction.locale, "cancelled"), view=None
+                **self._body(self._message(interaction.locale, "cancelled")), view=navigation(interaction)
             )
             self.stop()
         finally:
@@ -95,7 +107,7 @@ class OperationConfirmation(discord.ui.View):
         if self._prompt is None or self._processing:
             return
         try:
-            await self._prompt.edit(content=self._message(self._locale, "expired"), view=None)
+            await self._prompt.edit(**self._body(self._message(self._locale, "expired")), view=None)
         except discord.HTTPException as error:
             logger.warning("Не удалось обновить подтверждение операции (HTTP %s)", error.status)
 

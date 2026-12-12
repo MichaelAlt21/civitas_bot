@@ -15,6 +15,7 @@ from civitas.app.prosecutor import (
     ProsecutorService,
 )
 
+from .controls import Actions, Field
 from .localization import command_description, message
 from .responses import send_private_lines
 
@@ -119,6 +120,9 @@ def add_prosecutor_commands(
         async with _prosecutor_response(interaction):
             _require_guild(interaction, guild_scope)
             motion = await service.motion(interaction.guild_id, motion_id)
-            await send_private_lines(interaction, *_motion_details(interaction.locale, motion))
+            view = Actions(interaction)
+            if motion.applied_at is None:
+                view.form("menu.sign", approve.callback, motion.id, Field("ui.reason", PROSECUTOR_REASON_MAX_LENGTH))
+            await send_private_lines(interaction, *_motion_details(interaction.locale, motion), view=view)
 
     tree.add_command(prosecutor, guild=guild_scope)

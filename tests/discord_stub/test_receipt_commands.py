@@ -118,7 +118,7 @@ async def test_dm_is_neutral_and_nonce_stable_on_retry():
     assert first == retry
     body = first.args[0]
     assert "Операция № 2" in body
-    assert "/wallet receipt transaction_id:2" in body
+    assert "/menu" in body and "Введите 2." in body
     assert "123456" not in body
     assert "перевод" not in body
     assert str(USER_ID) not in body

@@ -13,8 +13,10 @@ from civitas.app.citizens import CitizenshipAccessError
 from civitas.app.maintenance import MAINTENANCE_REASON_MAX_LENGTH, MaintenanceError
 from civitas.app.presentation import PresentationBinding, PresentationError
 
+from .controls import Actions
+from .menu_forms import form_button
 from .localization import command_description, message
-from .responses import send_private_lines
+from .responses import send_private_lines, via_menu
 from .roles import safe_assignable_role
 
 if TYPE_CHECKING:
@@ -116,15 +118,17 @@ def _add_audit(admin: app_commands.Group, service: AdminAuditService) -> None:
         except (AdminAuditError, CitizenshipAccessError) as error:
             await send_private_lines(interaction, _error_message(locale, error))
             return
+        panel = Actions(interaction)
+        panel.pages(audit.callback, page, len(records) == ADMIN_AUDIT_PAGE_SIZE and page < ADMIN_AUDIT_MAX_PAGE)
         if not records:
-            await send_private_lines(interaction, message(locale, "admin.audit.empty", page=str(page)))
+            await send_private_lines(interaction, message(locale, "admin.audit.empty", page=str(page)), view=panel)
             return
 
         parts = [message(locale, "admin.audit.title", page=str(page))]
         parts.extend(_audit_row(locale, entry) for entry in records)
-        if len(records) == ADMIN_AUDIT_PAGE_SIZE and page < ADMIN_AUDIT_MAX_PAGE:
+        if len(records) == ADMIN_AUDIT_PAGE_SIZE and page < ADMIN_AUDIT_MAX_PAGE and not via_menu(interaction):
             parts.append(message(locale, "admin.audit.next", page=str(page + 1)))
-        await send_private_lines(interaction, *parts)
+        await send_private_lines(interaction, *parts, view=panel)
 
 
 async def _set_admission(
@@ -191,15 +195,20 @@ def _add_admission(admin: app_commands.Group, service: AdmissionService) -> None
         except (AdmissionError, CitizenshipAccessError) as error:
             await send_private_lines(interaction, _error_message(locale, error))
             return
+        panel = Actions(interaction)
+        panel.pages(list_allowed.callback, page, len(user_ids) == ADMISSION_PAGE_SIZE and page < ADMISSION_MAX_PAGE)
+        form_button(panel, "menu.add", add)
+        if user_ids:
+            form_button(panel, "menu.remove", remove)
         if not user_ids:
-            await send_private_lines(interaction, message(locale, "admin.admission.list.empty", page=str(page)))
+            await send_private_lines(interaction, message(locale, "admin.admission.list.empty", page=str(page)), view=panel)
             return
 
         parts = [message(locale, "admin.admission.list.title", page=str(page))]
         parts.extend(f"<@{user_id}> · `{user_id}`" for user_id in user_ids)
-        if len(user_ids) == ADMISSION_PAGE_SIZE and page < ADMISSION_MAX_PAGE:
+        if len(user_ids) == ADMISSION_PAGE_SIZE and page < ADMISSION_MAX_PAGE and not via_menu(interaction):
             parts.append(message(locale, "admin.admission.list.next", page=str(page + 1)))
-        await send_private_lines(interaction, *parts)
+        await send_private_lines(interaction, *parts, view=panel)
 
     admin.add_command(admission)
 

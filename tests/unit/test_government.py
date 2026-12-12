@@ -7,7 +7,9 @@ from unittest.mock import AsyncMock
 import pytest
 
 from civitas.app.citizens import CitizensService, CitizenshipAccessError
-from civitas.app.government import ElectionRules, GovernmentError, GovernmentErrorReason, GovernmentRepository, GovernmentService
+from civitas.app.government import (
+    ElectionRules, GovernmentError, GovernmentErrorReason, GovernmentRepository, GovernmentService, public_poll_source,
+)
 from civitas.domain.citizens import Citizen, CitizenStatus
 from civitas.domain.government import Election, ElectionStatus, Impeachment, OfficeKind, OfficeRoleAssignment, OfficeTerm
 
@@ -24,6 +26,16 @@ POLL = "https://poll.example/results/17"
 PRESIDENT_TERM = OfficeTerm(
     1, OfficeKind.PRESIDENT, 1, ALICE.id, ALICE.discord_user_id, NOW - timedelta(days=1), NOW + timedelta(days=27),
 )
+
+
+@pytest.mark.parametrize("path", [
+    "channels/999/200/300", "channels/100/200", "channels/@me/200/300",
+    "channels/100/0/300", "channels/100/200/18446744073709551616", "invite/123",
+])
+def test_discord_poll_requires_message_in_configured_guild(path):
+    with pytest.raises(GovernmentError) as error:
+        public_poll_source(f"https://discord.com/{path}", frozenset({"discord.com"}), DISCORD_GUILD)
+    assert error.value.reason == GovernmentErrorReason.INVALID_SOURCE
 
 
 @pytest.fixture

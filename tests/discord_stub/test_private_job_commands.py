@@ -38,6 +38,9 @@ SUBMITTED_JOB = replace(
 @pytest.fixture
 def commands():
     service = Mock(spec=PrivateJobService)
+    service.available_actions = PrivateJobService(
+        Mock(), guild_id=GUILD_ID, authorize=Mock(), arbiter_user_ids=[ARBITER], clock=lambda: NOW,
+    ).available_actions
     tree = app_commands.CommandTree(discord.Client(intents=discord.Intents.none()))
     guild = discord.Object(id=GUILD_ID)
     add_private_job_commands(tree, guild_scope=guild, private_jobs_service=service, currency_symbol="CP")
@@ -159,7 +162,7 @@ async def test_catalogue_and_mine_pass_page_without_exposing_proof(commands):
 @pytest.mark.asyncio
 async def test_detail_exposes_proof_only_after_service_authorization_and_privately(commands):
     service, _, work = commands
-    service.get_job.side_effect = [SUBMITTED_JOB, PrivateJobError(PrivateJobErrorReason.NOT_JOB_PARTY)]
+    service.job_access.side_effect = [(SUBMITTED_JOB, SUBMITTED_JOB.owner_citizen_id), PrivateJobError(PrivateJobErrorReason.NOT_JOB_PARTY)]
     approved, denied = _interaction(OWNER), _interaction(OUTSIDER, locale=discord.Locale.american_english)
     for request in (approved, denied):
         await work.get_command("list").callback(request, job_id=SUBMITTED_JOB.id)
@@ -167,7 +170,7 @@ async def test_detail_exposes_proof_only_after_service_authorization_and_private
     assert "Private evidence" in _private_reply(approved)
     assert OPEN_JOB.publication_reason not in _private_reply(approved)
     assert _private_reply(denied) == message(denied.locale, "work.error.not_job_party")
-    assert service.get_job.await_args_list[1].args == (GUILD_ID, OUTSIDER, SUBMITTED_JOB.id)
+    assert service.job_access.await_args_list[1].args == (GUILD_ID, OUTSIDER, SUBMITTED_JOB.id)
 
 
 @pytest.mark.parametrize(("command", "method", "actor", "args", "kwargs", "result"), [

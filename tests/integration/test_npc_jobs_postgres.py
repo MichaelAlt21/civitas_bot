@@ -84,6 +84,11 @@ async def test_open_and_submitted_npc_jobs_keep_their_order_across_pages(pg_engi
     for task_id in submitted:
         await service.claim(GUILD, WORKERS[0], task_id)
         await service.submit(GUILD, WORKERS[0], task_id, "Job completed")
+    own = await service.list_my_tasks(GUILD, WORKERS[0])
+    assert [task.id for task, _ in own] == list(reversed(submitted))[:JOBS_PAGE_SIZE]
+    assert all(status.value == "SUBMITTED" for _, status in own)
+    assert len(await service.list_my_tasks(GUILD, WORKERS[0], page=2)) == 1
+    assert await service.list_my_tasks(GUILD, WORKERS[1]) == ()
     assert await service.list_submitted_task_ids(GUILD, REVIEWERS[0]) == submitted[:JOBS_PAGE_SIZE]
     assert await service.list_submitted_task_ids(GUILD, REVIEWERS[0], page=2) == submitted[JOBS_PAGE_SIZE:]
     assert await service.list_submitted_task_ids(GUILD, REVIEWERS[0], page=3) == ()

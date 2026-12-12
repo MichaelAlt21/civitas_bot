@@ -31,6 +31,7 @@ class ProfileDetails:
     offices: tuple[OfficeKind, ...] = ()
     companies: tuple[str, ...] = ()
     assets: tuple[str, ...] = ()
+    terms: tuple[OfficeTerm, ...] = ()
 
 
 class ProfileService:
@@ -56,4 +57,5 @@ class ProfileService:
             tuple(term.office for term in terms if term.holder_citizen_id == citizen.id),
             tuple(company.name for company in companies[:5]),
             tuple(asset.name for asset in assets),
+            tuple(term for term in terms if term.holder_citizen_id == citizen.id),
         )

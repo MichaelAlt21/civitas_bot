@@ -373,11 +373,15 @@ class AssetService:
             return await repository.list_resale_offers(actor.guild_id, actor.id, ASSET_PAGE_SIZE, offset=offset)
 
     async def get_resale_offer(self, guild_id: int | None, user_id: int, offer_id: int) -> AssetResale:
+        offer, _ = await self.resale_access(guild_id, user_id, offer_id)
+        return offer
+
+    async def resale_access(self, guild_id: int | None, user_id: int, offer_id: int) -> tuple[AssetResale, int]:
         await self._authorize(guild_id, user_id)
         self._require_resale_tax()
         async with self._unit_of_work() as repository:
             actor = await self._citizen(repository, user_id)
-            return await self._resale_offer(repository, actor, offer_id)
+            return await self._resale_offer(repository, actor, offer_id), actor.id
 
     async def quote_resale(self, guild_id: int | None, user_id: int, offer_id: int) -> AssetResaleQuote:
         await self._authorize(guild_id, user_id)

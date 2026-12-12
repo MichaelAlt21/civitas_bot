@@ -1,5 +1,6 @@
 """Record external votes and independently certify public mandates and impeachment."""
 
+import re
 from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass, replace
@@ -198,11 +199,18 @@ def _validate_key(key: str) -> None:
         raise GovernmentError(GovernmentErrorReason.INVALID_REQUEST_KEY)
 
 
-def _poll_source_key(parts: SplitResult) -> str:
+_DISCORD_HOST = re.compile(r"(?:(?:canary|ptb|www)\.)?discord(?:app)?\.com")
+_MESSAGE_PATH = re.compile(r"/channels/([1-9][0-9]{0,19})/([1-9][0-9]{0,19})/([1-9][0-9]{0,19})/?")
+
+
+def poll_source_key(source_url: str) -> str:
+    parts = urlsplit(source_url)
+    if _DISCORD_HOST.fullmatch(parts.hostname or "") and _MESSAGE_PATH.fullmatch(parts.path):
+        return "https://discord.com" + parts.path.rstrip("/")
     return urlunsplit((parts.scheme, parts.hostname or "", parts.path.rstrip("/"), parts.query, ""))
 
 
-def public_poll_source(source_url: str, allowed_hosts: frozenset[str]) -> str:
+def public_poll_source(source_url: str, allowed_hosts: frozenset[str], guild_id: int) -> str:
     if not isinstance(source_url, str) or not 1 <= len(source_url) <= 500 or any(
         char.isspace() or ord(char) < 32 or char == "\\" for char in source_url
     ):
@@ -217,7 +225,11 @@ def public_poll_source(source_url: str, allowed_hosts: frozenset[str]) -> str:
         allowed = False
     if not allowed:
         raise GovernmentError(GovernmentErrorReason.INVALID_SOURCE)
-    return _poll_source_key(parts)
+    if _DISCORD_HOST.fullmatch(parts.hostname or ""):
+        match = _MESSAGE_PATH.fullmatch(parts.path)
+        if not match or int(match[1]) != guild_id or not all(is_discord_id(int(i)) for i in match.groups()):
+            raise GovernmentError(GovernmentErrorReason.INVALID_SOURCE)
+    return poll_source_key(source_url)
 
 
 def poll_quorum(eligible: int, quorum_bp: int, quorum_min: int) -> int:
@@ -385,6 +397,8 @@ class GovernmentService:
             if election.is_cancelled:
                 raise GovernmentError(GovernmentErrorReason.ELECTION_CANCELLED)
             source_key = self._validate_source(source_url)
+            if source_key.startswith("https://discord.com/channels/"):
+                source_url = source_key
             reason = _reason(reason)
             candidate_tallies = self._validate_tallies(election, participants, tallies)
             previous = election.protocol
@@ -395,7 +409,7 @@ class GovernmentService:
                 and now >= election.extended_until
             )
             if not extension_closed and previous is not None and (
-                _poll_source_key(urlsplit(previous.source_url)), previous.participants, previous.tallies,
+                poll_source_key(previous.source_url), previous.participants, previous.tallies,
                 previous.recorded_by_citizen_id, previous.reason,
             ) == (source_key, participants, candidate_tallies, actor.id, reason):
                 return election
@@ -596,6 +610,8 @@ class GovernmentService:
     ) -> Impeachment:
         async with self._impeachment_action(guild_id, user_id, impeachment_id) as (repository, actor, ballot):
             source_key = self._validate_source(source_url)
+            if source_key.startswith("https://discord.com/channels/"):
+                source_url = source_key
             reason = _reason(reason)
             if (
                 type(participants) is not int or not 0 <= participants <= len(ballot.eligible_citizen_ids)
@@ -604,7 +620,7 @@ class GovernmentService:
                 raise GovernmentError(GovernmentErrorReason.INVALID_IMPEACHMENT_TALLY)
             if ballot.source_url is not None:
                 if (
-                    _poll_source_key(urlsplit(ballot.source_url)), ballot.participants, ballot.votes_for,
+                    poll_source_key(ballot.source_url), ballot.participants, ballot.votes_for,
                     ballot.recorded_by_citizen_id, ballot.public_reason,
                 ) == (source_key, participants, votes_for, actor.id, reason):
                     return ballot
@@ -709,6 +725,9 @@ class GovernmentService:
         async with self._unit_of_work() as repository:
             internal_guild_id = await repository.ensure_guild(self._guild_id)
             return tuple(self._public_election(election) for election in await repository.list_results(internal_guild_id, 10))
+
+    def is_commissioner(self, user_id: int) -> bool:
+        return user_id in self._commissioners
 
     async def list_unfinished_elections(self, guild_id: int | None, user_id: int) -> tuple[Election, ...]:
         await self._commissioner(guild_id, user_id)
@@ -815,7 +834,7 @@ class GovernmentService:
         return election
 
     def _validate_source(self, source_url: str) -> str:
-        return public_poll_source(source_url, self._poll_hosts)
+        return public_poll_source(source_url, self._poll_hosts, self._guild_id)
 
     @staticmethod
     def _validate_tallies(

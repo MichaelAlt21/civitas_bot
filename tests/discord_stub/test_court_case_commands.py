@@ -43,6 +43,7 @@ def commands():
     tree = app_commands.CommandTree(discord.Client(intents=discord.Intents.none()))
     scope = discord.Object(id=GUILD_ID)
     service = Mock(spec=CourtCaseService)
+    service.case_access.return_value = (summary(), False, False)
     add_court_commands(tree, guild_scope=scope, service=Mock(spec=CourtService), case_service=service)
     court = tree.get_command("court", guild=scope)
     return service, tree, court, court.get_command("case")
@@ -251,14 +252,14 @@ async def test_fine_status_receives_caller_id_and_replies_privately(commands):
 @pytest.mark.asyncio
 async def test_show_returns_only_summary_unless_the_service_allows_statement(commands):
     service, _, _, cases = commands
-    service.case.side_effect = [(summary(), False), (record(), True)]
+    service.case_access.side_effect = [(summary(), False, False), (record(), True, False)]
     ordinary = interaction()
     authorized = interaction(locale=discord.Locale.american_english)
 
     await cases.get_command("show").callback(ordinary, CASE_ID)
     await cases.get_command("show").callback(authorized, CASE_ID)
 
-    assert [call.args for call in service.case.await_args_list] == [(GUILD_ID, ACTOR_ID, CASE_ID)] * 2
+    assert [call.args for call in service.case_access.await_args_list] == [(GUILD_ID, ACTOR_ID, CASE_ID)] * 2
     ordinary_content = private_pages(ordinary)[0]
     assert f"Дело № {CASE_ID} · Уголовное" in ordinary_content
     assert f"Редакция закона № {LAW_REVISION_ID}" in ordinary_content
@@ -275,7 +276,7 @@ async def test_show_returns_only_summary_unless_the_service_allows_statement(com
 @pytest.mark.asyncio
 async def test_private_statement_handles_discord_page_limits(commands):
     service, _, _, cases = commands
-    service.case.return_value = (replace(record(), statement="*😎" * (CASE_STATEMENT_MAX_LENGTH // 2)), True)
+    service.case_access.return_value = (replace(record(), statement="*😎" * (CASE_STATEMENT_MAX_LENGTH // 2)), True, False)
     request = interaction()
 
     await cases.get_command("show").callback(request, CASE_ID)
@@ -438,9 +439,9 @@ async def test_decide_challenge_rejects_invalid_outcome_and_localizes_a_hearing_
 async def test_decision_and_docket_draw_the_outcome_without_revealing_case_materials(commands):
     service, _, _, cases = commands
     service.decision.side_effect = [None, verdict(act_kind=ActKind.DECREE, outcome=AdministrativeOutcome.DENIED)]
-    service.case.return_value = (
+    service.case_access.return_value = (
         replace(summary(), kind=CaseKind.ADMINISTRATIVE, administrative_outcome=AdministrativeOutcome.DENIED),
-        False,
+        False, False,
     )
     decision = cases.get_command("decision").callback
     undecided = interaction(locale=discord.Locale.american_english)

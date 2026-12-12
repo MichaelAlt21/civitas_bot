@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from functools import partial
 
 import discord
 from discord import app_commands
@@ -12,8 +13,12 @@ from civitas.domain.ledger import LedgerError
 from civitas.domain.market import MAX_DELIVERY_HOURS, Company, MarketOrder, OrderStatus
 
 from .confirmation import OperationConfirmation
+from .controls import Actions, Field
+from .graphics import document
+from .portraits import portraits
+from .menu_forms import form_button
 from .localization import command_description, message
-from .responses import send_private_lines as _reply
+from .responses import navigation, send_private_lines as _reply, via_menu
 
 _MARKET_ERRORS = (CitizenshipAccessError, MarketError, LedgerError)
 _ORDER_ACTIONS = (
@@ -46,6 +51,7 @@ async def _show_page(
     title_key: str,
     empty_key: str,
     rows: list[str],
+    view: Actions,
 ) -> None:
     locale = interaction.locale
     if not rows:
@@ -53,13 +59,13 @@ async def _show_page(
             reply = message(locale, empty_key)
         else:
             reply = message(locale, "market.page.empty", page=str(page))
-        await _reply(interaction, reply)
+        await _reply(interaction, reply, view=view)
         return
 
     parts = [message(locale, "market.page.title", title=message(locale, title_key), page=str(page)), *rows]
-    if len(rows) == MARKET_PAGE_SIZE:
+    if len(rows) == MARKET_PAGE_SIZE and not via_menu(interaction):
         parts.append(message(locale, "market.page.next", command=command, page=str(page + 1)))
-    await _reply(interaction, *parts)
+    await _reply(interaction, *parts, view=view)
 
 
 class _OfferBrowser(discord.ui.View):
@@ -218,7 +224,10 @@ def add_market_commands(
                 if not records:
                     await _reply(interaction, message(locale, "company.list.empty"))
                     return
-                await _reply(interaction, message(locale, "company.list.title"), *(_company_card(locale, c) for c in records))
+                view = Actions(interaction)
+                view.select("menu.company", ((c.id, f"#{c.id} · {c.name}") for c in records[:25]), info.callback)
+                await _reply(interaction, message(locale, "company.list.title"),
+                             *(_company_card(locale, c) for c in records), view=view)
                 return
 
             company = await market_service.company_info(interaction.guild_id, interaction.user.id, company_id)
@@ -226,7 +235,23 @@ def add_market_commands(
             if balance:
                 amount = await market_service.company_balance(interaction.guild_id, interaction.user.id, company_id)
                 parts.append(message(locale, "company.info.balance", amount=f"{amount} {currency_symbol}"))
-            await _reply(interaction, *parts)
+            people = await portraits(interaction, [company.owner_discord_user_id], photos=False)
+            owner = people.get(company.owner_discord_user_id)
+            fields = (
+                (message(locale, "art.owner"), owner.name if owner else message(locale, "card.unknown")),
+                (message(locale, "art.date"), company.created_at.strftime("%d.%m.%Y")),
+                (message(locale, "art.activity"), company.activity),
+            )
+            view = Actions(interaction)
+            if company.owner_discord_user_id == interaction.user.id:
+                view.button("ui.balance", partial(info.callback, company_id=company_id, balance=True))
+                form_button(view, "menu.offer", publish_offer, company_id=company_id)
+                work = tree.get_command("work", guild=guild_scope)
+                if work and work.get_command("publish"):
+                    form_button(view, "art.publish", work.get_command("publish"), company_id=company_id)
+            view.button("menu.company", info.callback)
+            await _reply(interaction, *parts, view=view, title=message(locale, "art.company"),
+                         draw=partial(document, locale, "company", company.id, company.name, fields))
 
     @market.command(name="list", description=command_description("market.list"))
     @app_commands.describe(page=command_description("market.page"))
@@ -258,7 +283,7 @@ def add_market_commands(
         view = None
         if offers or page > 1:
             view = _OfferBrowser(interaction, offers, page, currency_symbol, show_offers, buy.callback)
-        await interaction.edit_original_response(embed=embed, view=view, allowed_mentions=discord.AllowedMentions.none())
+        await interaction.edit_original_response(embed=embed, view=navigation(interaction, view), allowed_mentions=discord.AllowedMentions.none())
 
     @market.command(name="offer", description=command_description("market.offer"))
     @app_commands.describe(
@@ -335,6 +360,9 @@ def add_market_commands(
             )
             await confirmation.show(interaction, f"{prompt}\n\n{source}")
 
+    async def submit_reason(click: discord.Interaction, order_id: int, reason: str, *, action: str) -> None:
+        await order_command.callback(click, order_id=order_id, action=action, reason=reason)
+
     @market.command(name="order", description=command_description("market.order"))
     @app_commands.choices(action=_order_choices())
     @app_commands.describe(
@@ -368,8 +396,18 @@ def add_market_commands(
                 title_key = "market.order.disputes_title" if disputes_only else "market.order.list"
                 empty_key = "market.order.disputes_empty" if disputes_only else "market.order.empty"
                 command = "/market order disputes_only:true" if disputes_only else "/market order"
+                view = Actions(interaction)
+                view.select("ui.order", (
+                    (o.id, f"#{o.id} · {o.price} {currency_symbol} · {o.title}") for o in orders
+                ), order_command.callback)
+                view.pages(partial(order_command.callback, disputes_only=disputes_only),
+                           page_number, len(orders) == MARKET_PAGE_SIZE)
+                if disputes_only:
+                    view.button("ui.orders", order_command.callback)
+                elif market_service.is_arbiter(user_id):
+                    view.button("ui.dispute_queue", partial(order_command.callback, disputes_only=True))
                 await _show_page(
-                    interaction,
+                    interaction, view=view,
                     page=page_number,
                     command=command,
                     title_key=title_key,
@@ -378,13 +416,15 @@ def add_market_commands(
                 )
                 return
 
+            viewer = None
             standard_actions = {
-                "view": market_service.get_order,
                 "deliver": market_service.deliver_order,
                 "accept": market_service.accept_order,
                 "cancel": market_service.cancel_order,
             }
-            if action in standard_actions:
+            if action == "view":
+                order, viewer = await market_service.order_access(guild_id, user_id, order_id)
+            elif action in standard_actions:
                 order = await standard_actions[action](guild_id, user_id, order_id)
             elif not reason:
                 await _reply(interaction, message(locale, "market.order.reason_required"))
@@ -398,4 +438,27 @@ def add_market_commands(
             else:
                 raise ValueError("Unknown Discord order action")
 
-            await _reply(interaction, *_order_details(locale, order, currency_symbol))
+            panel = Actions(interaction)
+            if order.status in (OrderStatus.FUNDED, OrderStatus.DELIVERED):
+                steps = ()
+                if viewer == order.buyer_citizen_id:
+                    steps = ("cancel",) if order.status == OrderStatus.FUNDED else ("accept",)
+                elif viewer == order.seller_citizen_id and order.status == OrderStatus.FUNDED:
+                    steps = ("deliver",)
+                for step in steps:
+                    key = f"market.action.{step}"
+                    panel.confirm(key, message(
+                        locale, "art.confirm_order", id=str(order.id), price=f"{order.price} {currency_symbol}",
+                        action=message(locale, key),
+                    ), partial(order_command.callback, order_id=order.id, action=step))
+                panel.form("ui.dispute", partial(submit_reason, action="dispute"), order.id,
+                           Field("ui.reason"), style=discord.ButtonStyle.danger)
+            elif (order.status == OrderStatus.DISPUTED and viewer is not None
+                  and viewer not in (order.buyer_citizen_id, order.seller_citizen_id)):
+                for step in ("resolve_settle", "resolve_refund"):
+                    panel.form(f"market.action.{step}", partial(submit_reason, action=step),
+                               order.id, Field("ui.reason"))
+            panel.button("ui.orders", order_command.callback)
+            if market_service.is_arbiter(user_id):
+                panel.button("ui.dispute_queue", partial(order_command.callback, disputes_only=True))
+            await _reply(interaction, *_order_details(locale, order, currency_symbol), view=panel)

@@ -42,7 +42,7 @@ RECORDER, REVIEWER, SECOND_REVIEWER, ORDINARY = 11, 12, 13, 14
 NOW = datetime(2026, 11, 13, 12, tzinfo=UTC)
 RULES = ElectionRules(
     min_eligible=4, quorum_bp=4000, quorum_min=3, parliament_seats=2, term_days=28,
-    voting_hours=48, extension_hours=24, poll_hosts=frozenset({"poll.example.test"}),
+    voting_hours=48, extension_hours=24, poll_hosts=frozenset({"poll.example.test", "discord.com"}),
 )
 SOURCE = "https://poll.example.test/president"
 
@@ -601,6 +601,30 @@ async def test_poll_source_is_reserved_across_offices_and_canonical_variants(pg_
         assert (await connection.execute(
             select(ElectionPollSourceRow.source_url, ElectionPollSourceRow.election_id)
         )).one() == (SOURCE, president.id)
+
+
+async def test_discord_message_is_bound_once_even_with_legacy_query_parameters(pg_engine: AsyncEngine):
+    _, service, clock = await _setup(pg_engine)
+    president = await _open(service, key="president")
+    parliament = await service.open_election(
+        GUILD, RECORDER, office=OfficeKind.PARLIAMENT, candidate_user_ids=(WINNER, RUNNER_UP),
+        reason="Open parliament poll", idempotency_key="parliament",
+    )
+    clock.now = max(president.closes_at, parliament.closes_at)
+    url = f"https://discord.com/channels/{GUILD}/701/902"
+    legacy = f"https://discord.com/channels/{GUILD}/701/903"
+    async with pg_engine.begin() as connection:
+        await connection.execute(insert(ElectionPollSourceRow).values(
+            guild_id=president.guild_id, election_id=president.id, source_url=legacy + "?old=1",
+        ))
+    tallies = {WINNER: 2, RUNNER_UP: 1}
+    recorded = await _record(service, president, tallies, source_url=url + "/?test=1#results")
+    assert recorded.protocol.source_url == url
+    assert await _record(service, president, tallies, source_url=url) == recorded
+    for duplicate in (url + "?test=2", legacy):
+        with pytest.raises(GovernmentError) as error:
+            await _record(service, parliament, tallies, source_url=duplicate)
+        assert error.value.reason == GovernmentErrorReason.INVALID_SOURCE
 
 
 async def test_cancelled_retry_is_replaced_in_same_slot_with_public_reason(pg_engine: AsyncEngine) -> None:

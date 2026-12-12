@@ -12,11 +12,11 @@ from civitas.domain.ledger import MAX_AMOUNT, LedgerError, LedgerErrorReason
 
 from .citizens import AccessDeniedReason, CitizenshipAccessError, is_discord_id
 from .court_cases import AdministrativeDecision, CaseKind, CourtCase, MeritsDecision
-from .government import GovernmentError, poll_quorum, public_poll_source
+from .government import GovernmentError, poll_quorum, poll_source_key, public_poll_source
 from .law import LawRevision
 from .prosecutor import ProsecutorMotion
 
-_FILING_PERIOD = timedelta(hours=24)
+FILING_PERIOD = timedelta(hours=24)
 _VOTING_PERIOD = timedelta(hours=48)
 _EXTENSION_PERIOD = timedelta(hours=24)
 
@@ -174,7 +174,7 @@ class CourtAppealService:
     async def reconcile_fines(self) -> None:
         try:
             async with self._unit_of_work() as repository:
-                await repository.reconcile_court_fines(self._guild_id, now=self._now(), filing_period=_FILING_PERIOD)
+                await repository.reconcile_court_fines(self._guild_id, now=self._now(), filing_period=FILING_PERIOD)
         except LedgerError as error:
             if error.reason is not LedgerErrorReason.ECONOMY_READ_ONLY:
                 raise
@@ -194,20 +194,20 @@ class CourtAppealService:
                     raise CourtAppealError(CourtAppealErrorReason.ALREADY_FILED)
                 return existing
             now = self._now()
-            if now < decision.decided_at or now > decision.decided_at + _FILING_PERIOD:
+            if now < decision.decided_at or now > decision.decided_at + FILING_PERIOD:
                 raise CourtAppealError(CourtAppealErrorReason.DEADLINE_PASSED)
             return await repository.add_court_appeal(CourtAppeal(actor.guild_id, case_id, actor.id, now))
 
     async def open(self, guild_id: int | None, user_id: int, case_id: int, *, source_url: str) -> CourtAppeal:
         self._require_scope(guild_id, case_id)
         try:
-            source = public_poll_source(source_url, self._poll_hosts)
+            source = public_poll_source(source_url, self._poll_hosts, self._guild_id)
         except GovernmentError:
             raise CourtAppealError(CourtAppealErrorReason.INVALID_SOURCE) from None
         async with self._unit_of_work() as repository:
             actor, appeal, excluded = await self._commission_case(repository, user_id, case_id)
             if appeal.source_url is not None:
-                if appeal.source_url != source:
+                if poll_source_key(appeal.source_url) != source:
                     raise CourtAppealError(CourtAppealErrorReason.ALREADY_OPEN)
                 return appeal
             electorate = await repository.list_verified_admitted_citizens(actor.guild_id)
@@ -285,6 +285,21 @@ class CourtAppealService:
             return await repository.add_appeal_confirmation(AppealConfirmation(
                 actor.guild_id, case_id, round_number, actor.id, now, outcome, extended_until,
             ))
+
+    def is_commissioner(self, user_id: int) -> bool:
+        return user_id in self._commissioners
+
+    async def review_tally(self, guild_id: int | None, user_id: int, case_id: int) -> AppealTally:
+        self._require_scope(guild_id, case_id)
+        async with self._unit_of_work() as repository:
+            actor, appeal, _ = await self._commission_case(repository, user_id, case_id, write=False)
+            _require_open(appeal)
+            tally = await repository.get_appeal_tally(actor.guild_id, case_id, appeal.round_number)
+            if tally is None:
+                raise CourtAppealError(CourtAppealErrorReason.TALLY_REQUIRED)
+            if tally.recorded_by_citizen_id == actor.id:
+                raise CourtAppealError(CourtAppealErrorReason.INDEPENDENT_CONFIRMATION)
+            return tally
 
     async def show(self, guild_id: int | None, case_id: int) -> CourtAppeal:
         self._require_scope(guild_id, case_id)

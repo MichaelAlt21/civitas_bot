@@ -422,11 +422,14 @@ class MarketService:
             )
             return order
 
+    def is_arbiter(self, user_id: int) -> bool:
+        return user_id in self._arbiter_user_ids
+
     async def list_orders(
         self, guild_id: int | None, user_id: int, *, page: int = 1, disputes_only: bool = False,
     ) -> tuple[MarketOrder, ...]:
         await self._authorize(guild_id, user_id)
-        is_arbiter = user_id in self._arbiter_user_ids
+        is_arbiter = self.is_arbiter(user_id)
         if disputes_only and not is_arbiter:
             raise MarketError(MarketErrorReason.ARBITER_REQUIRED)
         offset = _page_offset(page)
@@ -438,12 +441,16 @@ class MarketService:
             )
 
     async def get_order(self, guild_id: int | None, user_id: int, order_id: int) -> MarketOrder:
+        order, _ = await self.order_access(guild_id, user_id, order_id)
+        return order
+
+    async def order_access(self, guild_id: int | None, user_id: int, order_id: int) -> tuple[MarketOrder, int]:
         async with self._order_action(guild_id, user_id, order_id, lock=False) as (_, citizen, order):
             if citizen.id not in (order.buyer_citizen_id, order.seller_citizen_id) and not (
-                user_id in self._arbiter_user_ids and order.disputed_at is not None
+                self.is_arbiter(user_id) and order.disputed_at is not None
             ):
                 raise MarketError(MarketErrorReason.NOT_ORDER_PARTY)
-            return order
+            return order, citizen.id
 
     async def deliver_order(self, guild_id: int | None, user_id: int, order_id: int) -> MarketOrder:
         async with self._order_action(guild_id, user_id, order_id) as (repository, citizen, order):
@@ -542,7 +549,7 @@ class MarketService:
         self, guild_id: int | None, user_id: int, order_id: int, *, lock: bool = True, arbiter: bool = False
     ) -> AsyncIterator[tuple[MarketRepository, Citizen, MarketOrder]]:
         await self._authorize(guild_id, user_id)
-        if arbiter and user_id not in self._arbiter_user_ids:
+        if arbiter and not self.is_arbiter(user_id):
             raise MarketError(MarketErrorReason.ARBITER_REQUIRED)
         if not _valid_id(order_id):
             raise MarketError(MarketErrorReason.ORDER_NOT_FOUND)

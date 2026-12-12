@@ -2,6 +2,7 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from functools import partial
 
 import discord
 from discord import app_commands
@@ -13,8 +14,11 @@ from civitas.domain.ledger import LedgerError
 from civitas.domain.market import Company
 
 from .confirmation import OperationConfirmation
+from .controls import Actions
+from .graphics import document
+from .menu_forms import form_button
 from .localization import command_description, message
-from .responses import send_private_lines
+from .responses import send_private_lines, via_menu
 
 _ASSET_ERRORS = (CitizenshipAccessError, AssetError, LedgerError)
 
@@ -88,6 +92,7 @@ async def _show_page(
     page: int,
     command: str,
     rows: list[str],
+    view: Actions,
     hint: str | None = None,
     empty_page_key: str = "assets.page.empty",
 ) -> None:
@@ -97,16 +102,16 @@ async def _show_page(
             reply = message(locale, f"assets.{section}.empty")
         else:
             reply = message(locale, empty_page_key, page=str(page))
-        await send_private_lines(interaction, reply)
+        await send_private_lines(interaction, reply, view=view)
         return
 
     title = message(locale, f"assets.{section}.title")
     lines = [message(locale, "assets.page.title", title=title, page=str(page)), *rows]
     if hint:
         lines.append(hint)
-    if len(rows) == ASSET_PAGE_SIZE:
+    if len(rows) == ASSET_PAGE_SIZE and not via_menu(interaction):
         lines.append(message(locale, "assets.page.next", command=command, page=str(page + 1)))
-    await send_private_lines(interaction, *lines)
+    await send_private_lines(interaction, *lines, view=view)
 
 
 def add_asset_commands(
@@ -134,16 +139,23 @@ def add_asset_commands(
         async with _asset_response(interaction):
             if asset_id is not None:
                 asset = await asset_service.asset_info(interaction.guild_id, interaction.user.id, asset_id)
+                view = Actions(interaction)
+                view.button("ui.buy", partial(buy.callback, asset_id=asset.id), style=discord.ButtonStyle.primary)
+                view.button("ui.catalog", catalog.callback)
                 await send_private_lines(
                     interaction,
                     _catalog_row(locale, asset, currency_symbol),
-                    discord.utils.escape_markdown(asset.purpose),
+                    discord.utils.escape_markdown(asset.purpose), view=view,
                 )
                 return
 
             listings = await asset_service.catalog(interaction.guild_id, interaction.user.id, page=page)
+            view = Actions(interaction)
+            view.select("ui.asset", ((a.id, f"#{a.id} · {a.price} {currency_symbol} · {a.name}") for a in listings),
+                        catalog.callback)
+            view.pages(catalog.callback, page, len(listings) == ASSET_PAGE_SIZE)
             await _show_page(
-                interaction,
+                interaction, view=view,
                 section="catalog",
                 page=page,
                 command="/assets catalog",
@@ -166,8 +178,40 @@ def add_asset_commands(
                 interaction.guild_id, interaction.user.id, company_id=company_id, page=page
             )
             command = "/assets mine" if company_id is None else f"/assets mine company_id:{company_id}"
+            view = Actions(interaction)
+            async def certificate(click, asset_id):
+                async with _asset_response(click):
+                    current = await asset_service.list_owned_assets(
+                        click.guild_id, click.user.id, company_id=company_id, page=page,
+                    )
+                    asset = next((a for a in current if a.id == asset_id), None)
+                    if not asset:
+                        await send_private_lines(click, message(click.locale, "menu.expired"))
+                        return
+                    owner = click.user.display_name if company_id is None else message(
+                        click.locale, "art.company_owner", id=str(company_id),
+                    )
+                    fields = (
+                        (message(click.locale, "art.owner"), owner),
+                        (message(click.locale, "art.purpose"), asset.purpose),
+                        ("UTC", click.created_at.strftime("%d.%m.%Y %H:%M")),
+                    )
+                    panel = Actions(click)
+                    sell_command = assets.get_command("sell")
+                    if sell_command and company_id is None:
+                        form_button(panel, "menu.resell", sell_command, asset_id=asset_id)
+                    panel.button("ui.owned", partial(mine.callback, company_id=company_id))
+                    await send_private_lines(
+                        click, _owned_row(click.locale, asset), discord.utils.escape_markdown(asset.purpose),
+                        title=message(click.locale, "art.asset"), view=panel,
+                        draw=partial(document, click.locale, "asset", asset.id, asset.name, fields),
+                    )
+
+            view.select("art.doc", ((a.id, f"#{a.id} · {a.name}") for a in owned), certificate)
+            view.pages(partial(mine.callback, company_id=company_id), page, len(owned) == ASSET_PAGE_SIZE)
+            view.button("ui.catalog", catalog.callback)
             await _show_page(
-                interaction,
+                interaction, view=view,
                 section="mine",
                 page=page,
                 command=command,
@@ -336,16 +380,29 @@ def _add_resale_commands(
                 if page is not None:
                     await send_private_lines(interaction, message(locale, "assets.resale.list_options_only"))
                     return
-                offer = await service.get_resale_offer(interaction.guild_id, interaction.user.id, offer_id)
+                offer, viewer = await service.resale_access(interaction.guild_id, interaction.user.id, offer_id)
+                panel = Actions(interaction)
+                if offer.status == AssetResaleStatus.OPEN and viewer == offer.buyer_citizen_id:
+                    panel.button("menu.resale_buy", partial(resale_buy.callback, offer_id=offer.id))
+                if offer.status == AssetResaleStatus.OPEN and viewer == offer.seller_citizen_id:
+                    panel.confirm("menu.resale_cancel", message(locale, "menu.withdraw_confirm", id=str(offer.id)),
+                                  partial(resale_cancel.callback, offer_id=offer.id))
+                panel.button("ui.resale", resale.callback)
                 await send_private_lines(
-                    interaction, _resale_row(locale, offer, currency_symbol), _resale_terms(locale, offer, currency_symbol)
+                    interaction, _resale_row(locale, offer, currency_symbol),
+                    _resale_terms(locale, offer, currency_symbol), view=panel,
                 )
                 return
 
             page_number = 1 if page is None else page
             offers = await service.list_resale_offers(interaction.guild_id, interaction.user.id, page=page_number)
+            view = Actions(interaction)
+            view.select("ui.asset", (
+                (o.id, f"#{o.id} · {o.price} {currency_symbol} · #{o.asset_id}") for o in offers
+            ), resale.callback)
+            view.pages(resale.callback, page_number, len(offers) == ASSET_PAGE_SIZE)
             await _show_page(
-                interaction,
+                interaction, view=view,
                 section="resale",
                 page=page_number,
                 command="/assets resale",

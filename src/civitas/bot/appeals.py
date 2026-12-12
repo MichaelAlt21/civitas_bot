@@ -4,6 +4,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from functools import partial
 
 import discord
 from discord import app_commands
@@ -11,6 +12,7 @@ from discord import app_commands
 from civitas.app.citizens import AccessDeniedReason, CitizenshipAccessError
 from civitas.app.court_appeals import CourtAppeal, CourtAppealError, CourtAppealService
 
+from .controls import Action, Actions, Field
 from .localization import command_description, message
 from .responses import send_private_lines
 
@@ -91,19 +93,21 @@ def _appeal_details(locale: discord.Locale, appeal: CourtAppeal) -> list[str]:
 
 
 async def _send_voter_page(
-    interaction: discord.Interaction, case_id: int, snapshot: tuple[int, ...], page: int,
+    interaction: discord.Interaction, case_id: int, snapshot: tuple[int, ...], page: int, navigate: Action,
 ) -> None:
     locale = interaction.locale
     offset = (page - 1) * _VOTER_PAGE_SIZE
     ids = snapshot[offset:offset + _VOTER_PAGE_SIZE]
+    view = Actions(interaction)
+    view.pages(navigate, page, offset + len(ids) < len(snapshot))
     if not ids:
-        await send_private_lines(interaction, message(locale, "election.voters.empty", page=str(page)))
+        await send_private_lines(interaction, message(locale, "election.voters.empty", page=str(page)), view=view)
         return
     pages = (len(snapshot) + _VOTER_PAGE_SIZE - 1) // _VOTER_PAGE_SIZE
     await send_private_lines(
         interaction,
         message(locale, "court.appeal.voters", id=str(case_id), count=str(len(snapshot)), page=str(page), pages=str(pages)),
-        "```\n" + "\n".join(str(user_id) for user_id in ids) + "\n```",
+        "```\n" + "\n".join(str(user_id) for user_id in ids) + "\n```", view=view,
     )
 
 
@@ -115,13 +119,44 @@ def add_appeal_commands(
         raise ValueError("Register the court group before appeal commands")
     appeal = app_commands.Group(name="appeal", description=command_description("court.appeal"))
 
+    async def check_tally(click, case_id):
+        async with _appeal_response(click):
+            _require_guild(click, guild_scope)
+            tally = await service.review_tally(click.guild_id, click.user.id, case_id)
+            view = Actions(click)
+            view.button("ui.certify", partial(confirm.callback, case_id=case_id, round_number=tally.round_number),
+                        style=discord.ButtonStyle.success)
+            await send_private_lines(click, message(
+                click.locale, "court.appeal.recorded", id=str(case_id), round=str(tally.round_number),
+                participants=str(tally.participants), votes=str(tally.votes_to_cancel),
+            ), view=view)
+
+    async def send_record(interaction, record):
+        case_id = record.case_id
+        view = Actions(interaction)
+        view.button("ui.refresh", partial(show.callback, case_id=case_id))
+        if record.resolved_at is None and service.is_commissioner(interaction.user.id):
+            if record.source_url is None:
+                view.form("ui.open_poll", open_vote.callback, case_id,
+                          Field("ui.source", 500, placeholder=message(interaction.locale, "ui.check_poll_link")))
+            else:
+                async def tally(click, identifier, participants, votes):
+                    await record_tally.callback(click, identifier, record.round_number, participants, votes)
+
+                view.button("ui.voters", partial(voters.callback, case_id=case_id))
+                view.form("ui.protocol", tally, case_id,
+                          Field("ui.participants", 10, number=True, placeholder=message(interaction.locale, "ui.check_count")),
+                          Field("ui.votes_cancel", 10, number=True))
+                view.button("ui.check_tally", partial(check_tally, case_id=case_id))
+        await send_private_lines(interaction, *_appeal_details(interaction.locale, record), view=view)
+
     @appeal.command(name="file", description=command_description("court.appeal.file"))
     @app_commands.describe(case_id=command_description("court.case.id"))
     async def file(interaction: discord.Interaction, case_id: app_commands.Range[int, 1]) -> None:
         async with _appeal_response(interaction):
             _require_guild(interaction, guild_scope)
             record = await service.file(interaction.guild_id, interaction.user.id, case_id)
-            await send_private_lines(interaction, *_appeal_details(interaction.locale, record))
+            await send_record(interaction, record)
 
     @appeal.command(name="open", description=command_description("court.appeal.open"))
     @app_commands.describe(
@@ -134,7 +169,7 @@ def add_appeal_commands(
         async with _appeal_response(interaction):
             _require_guild(interaction, guild_scope)
             record = await service.open(interaction.guild_id, interaction.user.id, case_id, source_url=source_url)
-            await send_private_lines(interaction, *_appeal_details(interaction.locale, record))
+            await send_record(interaction, record)
 
     @appeal.command(name="voters", description=command_description("court.appeal.voters"))
     @app_commands.describe(
@@ -146,7 +181,7 @@ def add_appeal_commands(
         async with _appeal_response(interaction):
             _require_guild(interaction, guild_scope)
             snapshot = await service.voters(interaction.guild_id, interaction.user.id, case_id)
-            await _send_voter_page(interaction, case_id, snapshot, page)
+            await _send_voter_page(interaction, case_id, snapshot, page, partial(voters.callback, case_id=case_id))
 
     @appeal.command(name="record", description=command_description("court.appeal.record"))
     @app_commands.describe(
@@ -178,7 +213,7 @@ def add_appeal_commands(
         async with _appeal_response(interaction):
             _require_guild(interaction, guild_scope)
             record = await service.confirm(interaction.guild_id, interaction.user.id, case_id, round_number=round_number)
-            await send_private_lines(interaction, *_appeal_details(interaction.locale, record))
+            await send_record(interaction, record)
 
     @appeal.command(name="show", description=command_description("court.appeal.show"))
     @app_commands.describe(case_id=command_description("court.case.id"))
@@ -186,6 +221,6 @@ def add_appeal_commands(
         async with _appeal_response(interaction):
             _require_guild(interaction, guild_scope)
             record = await service.show(interaction.guild_id, case_id)
-            await send_private_lines(interaction, *_appeal_details(interaction.locale, record))
+            await send_record(interaction, record)
 
     court.add_command(appeal)

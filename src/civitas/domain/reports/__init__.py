@@ -45,6 +45,7 @@ class TreasuryReport:
     budget_articles: tuple[BudgetArticleReport, ...]
     asset_resale_tax: int = 0
     court_fines: int = 0
+    daily_balances: tuple[int, ...] = ()
 
     @property
     def available_cash(self) -> int:
@@ -67,6 +68,8 @@ class TreasuryReport:
             del payload["asset_resale_tax"]
         if self.court_fines == 0:
             del payload["court_fines"]
+        if not self.daily_balances:
+            del payload["daily_balances"]
         payload["version"] = 1
         payload["window"] = {
             "week_start": self.window.week_start.isoformat(),
@@ -82,6 +85,7 @@ class TreasuryReport:
         fields = dict(payload)
         if fields.pop("version", None) != 1:
             raise ValueError("Unsupported treasury report payload version")
+        fields["daily_balances"] = tuple(fields.get("daily_balances", ()))
         window = fields.pop("window")
         return cls(
             window=ReportWindow(

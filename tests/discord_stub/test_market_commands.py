@@ -45,6 +45,7 @@ ORDER = MarketOrder(
 @pytest.fixture
 def market_commands():
     service = Mock(spec=MarketService)
+    service.is_arbiter.side_effect = lambda user_id: user_id == ARBITER_ID
     type(service).registration_fee = PropertyMock(return_value=150)
     tree = app_commands.CommandTree(discord.Client(intents=discord.Intents.none()))
     guild = discord.Object(id=GUILD_ID)
@@ -279,14 +280,14 @@ async def test_order_list_hides_dispute_reason_and_detail_is_private(market_comm
     service, _, _, market = market_commands
     disputed = replace(ORDER, status=OrderStatus.DISPUTED, dispute_reason="Private details")
     service.list_orders.return_value = (disputed,)
-    service.get_order.return_value = disputed
+    service.order_access.return_value = (disputed, disputed.seller_citizen_id)
     listing, detail = interaction(actor=SELLER_ID), interaction(actor=SELLER_ID)
 
     await market.get_command("order").callback(listing)
     await market.get_command("order").callback(detail, ORDER.id)
 
     service.list_orders.assert_awaited_once_with(GUILD_ID, SELLER_ID, page=1, disputes_only=False)
-    service.get_order.assert_awaited_once_with(GUILD_ID, SELLER_ID, ORDER.id)
+    service.order_access.assert_awaited_once_with(GUILD_ID, SELLER_ID, ORDER.id)
     assert "Private details" not in private_reply(listing)
     assert "Private details" in private_reply(detail)
 
@@ -353,7 +354,7 @@ async def test_market_list_options_cannot_be_combined_with_single_order_or_actio
 
     assert private_reply(command) == "Параметры page и disputes_only доступны для списка заказов без номера и действия."
     service.list_orders.assert_not_awaited()
-    service.get_order.assert_not_awaited()
+    service.order_access.assert_not_awaited()
     service.accept_order.assert_not_awaited()
 
 

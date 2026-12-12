@@ -1,0 +1,7 @@
+# Optional second file for a VPS. The bot uses db:5432 on the Compose network.
+services:
+  db:
+    ports: !reset []
+    restart: unless-stopped
+  bot:
+    restart: unless-stopped

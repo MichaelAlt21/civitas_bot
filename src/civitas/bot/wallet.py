@@ -8,7 +8,11 @@ from civitas.app.wallet import WalletError, WalletService
 from civitas.domain.ledger import LedgerError
 
 from .confirmation import OperationConfirmation
+from .controls import Actions
+from .graphics import cards_enabled
+from .responses import navigation, send_private_lines
 from .localization import command_description, message, transaction_label
+from .menu_forms import CommandForm
 
 _WALLET_ERRORS = (CitizenshipAccessError, WalletError, LedgerError)
 _HISTORY_LIMIT = 10
@@ -56,7 +60,15 @@ def add_wallet_commands(
             title=message(locale, "wallet.balance.title"), description=f"**{amount} {currency_symbol}**",
             colour=discord.Colour.teal(),
         )
-        await interaction.followup.send(embed=embed, view=_HistoryButton(locale, history.callback), ephemeral=True)
+        view = _HistoryButton(locale, history.callback)
+        if cards_enabled(interaction):
+            async def new_transfer(click):
+                await click.response.send_modal(CommandForm(click, transfer, transfer.callback))
+
+            button = discord.ui.Button(label=message(locale, "menu.transfer"), style=discord.ButtonStyle.primary)
+            button.callback = new_transfer
+            view.add_item(button)
+        await interaction.followup.send(embed=embed, view=navigation(interaction, view), ephemeral=True)
 
     @wallet.command(name="history", description=command_description("wallet.history"))
     async def history(interaction: discord.Interaction) -> None:
@@ -76,6 +88,17 @@ def add_wallet_commands(
                 reply = "\n".join([f"**{message(locale, 'wallet.history.title')}**", *lines])
             else:
                 reply = message(locale, "wallet.history.empty")
+            if cards_enabled(interaction):
+                view = Actions(interaction)
+                receipt = wallet.get_command("receipt")
+                if receipt:
+                    view.select("art.transactions", (
+                        (entry.transaction_id, f"#{entry.transaction_id} · {entry.delta:+d} {currency_symbol} · "
+                         + transaction_label(locale, entry.kind, entry.delta)) for entry in entries[:_HISTORY_LIMIT]
+                    ), receipt.callback)
+                view.button("ui.balance", balance.callback)
+                await send_private_lines(interaction, reply, view=view, color=0x53BBA2)
+                return
         await interaction.followup.send(reply, ephemeral=True)
 
     @wallet.command(name="transfer", description=command_description("wallet.transfer"))

@@ -284,7 +284,7 @@ async def test_sell_forwards_private_directed_terms_and_cancel_is_explicit(resal
         GUILD_ID, ISSUER_ID, asset_id=ASSET.id, buyer_user_id=BUYER_ID, price=200, idempotency_key=str(seller.id),
     )
     reply = private_reply(seller)
-    assert "/assets resale_buy offer_id:40" in reply
+    assert "/menu" in reply and "перепродажи" in reply
     assert "Покупатель платит 200 CP · Продавец получает 196 CP · Казна получает 4 CP" in reply
     service.buy_resale.assert_not_awaited()
 
@@ -297,7 +297,7 @@ async def test_sell_forwards_private_directed_terms_and_cancel_is_explicit(resal
 @pytest.mark.asyncio
 async def test_offer_lookup_and_listing_are_private_and_scoped_to_actor(resale_commands):
     service, _, assets = resale_commands
-    service.get_resale_offer.side_effect = [OFFER, AssetError(AssetErrorReason.RESALE_NOT_FOUND)]
+    service.resale_access.side_effect = [(OFFER, OFFER.buyer_citizen_id), AssetError(AssetErrorReason.RESALE_NOT_FOUND)]
     service.list_resale_offers.return_value = tuple(
         replace(OFFER, id=index) for index in range(1, ASSET_PAGE_SIZE + 1)
     )
@@ -310,7 +310,7 @@ async def test_offer_lookup_and_listing_are_private_and_scoped_to_actor(resale_c
     await command.callback(other, OFFER.id)
     await command.callback(listing, page=2)
 
-    assert [call.args for call in service.get_resale_offer.await_args_list] == [
+    assert [call.args for call in service.resale_access.await_args_list] == [
         (GUILD_ID, BUYER_ID, OFFER.id), (GUILD_ID, 999, OFFER.id),
     ]
     assert "Offer #40 · Asset #10 · 200 CP · Open" in private_reply(buyer)

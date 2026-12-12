@@ -10,6 +10,7 @@ from civitas.app.assets import AssetService
 from civitas.app.admin_audit import AdminAuditService
 from civitas.app.admin_operators import AdminOperatorPolicy
 from civitas.app.admission import AdmissionService
+from civitas.app.agenda import AgendaService
 from civitas.app.citizens import CitizensService
 from civitas.app.court import CourtService
 from civitas.app.court_appeals import CourtAppealService
@@ -49,6 +50,7 @@ from civitas.domain.ledger import LedgerError, LedgerErrorReason
 from civitas.infrastructure.db import create_db_engine
 from civitas.infrastructure.db.admin_audit import PostgresAdminAuditUnitOfWork
 from civitas.infrastructure.db.admission import PostgresAdmissionUnitOfWork
+from civitas.infrastructure.db.agenda import PostgresAgendaUnitOfWork
 from civitas.infrastructure.db.court import PostgresCourtUnitOfWork
 from civitas.infrastructure.db.court_appeals import PostgresCourtAppealUnitOfWork
 from civitas.infrastructure.db.court_cases import PostgresCourtCaseUnitOfWork
@@ -121,6 +123,13 @@ async def run_bot(settings: Settings) -> None:
             wallet_service=wallet,
             currency_symbol=currency_symbol,
             profile_service=ProfileService(unit_of_work, authorize=service.authorize),
+            agenda_service=AgendaService(
+                PostgresAgendaUnitOfWork(engine), guild_id=settings.guild_id,
+                commissioners=government_settings.commissioner_ids if government_settings else frozenset(),
+                reviewers=settings.jobs.reviewer_ids if settings.jobs else frozenset(),
+                arbiters=settings.market.arbiter_ids if settings.market else frozenset(),
+                operators=settings.technical_operator_ids, government_enabled=government_settings is not None,
+            ),
             track_membership=settings.track_membership,
         )
         bot.guide_staff = {
@@ -257,12 +266,17 @@ async def run_bot(settings: Settings) -> None:
                     extension_hours=government_settings.extension_hours, poll_hosts=government_settings.poll_hosts,
                 ),
             )
-            add_government_commands(bot.tree, guild_scope=bot.guild_scope, government_service=government)
+            court = CourtService(PostgresCourtUnitOfWork(engine), guild_id=settings.guild_id)
+            prosecutor = ProsecutorService(PostgresProsecutorUnitOfWork(engine), guild_id=settings.guild_id)
+            add_government_commands(
+                bot.tree, guild_scope=bot.guild_scope, government_service=government, court_service=court,
+                prosecutor_service=prosecutor, senate_seats=government_settings.parliament_seats,
+            )
             court_cases = CourtCaseService(PostgresCourtCaseUnitOfWork(engine), guild_id=settings.guild_id)
             add_court_commands(
                 bot.tree, guild_scope=bot.guild_scope,
-                service=CourtService(PostgresCourtUnitOfWork(engine), guild_id=settings.guild_id),
-                case_service=court_cases,
+                service=court,
+                case_service=court_cases, currency_symbol=currency_symbol,
             )
             court_appeals = CourtAppealService(
                 PostgresCourtAppealUnitOfWork(engine), guild_id=settings.guild_id,
@@ -272,7 +286,7 @@ async def run_bot(settings: Settings) -> None:
             )
             add_appeal_commands(bot.tree, guild_scope=bot.guild_scope, service=court_appeals)
             add_law_commands(
-                bot.tree, guild_scope=bot.guild_scope,
+                bot.tree, guild_scope=bot.guild_scope, prosecutor=prosecutor,
                 service=LawService(PostgresLawUnitOfWork(engine), guild_id=settings.guild_id),
             )
             add_law_commands(
@@ -281,7 +295,7 @@ async def run_bot(settings: Settings) -> None:
             )
             add_prosecutor_commands(
                 bot.tree, guild_scope=bot.guild_scope,
-                service=ProsecutorService(PostgresProsecutorUnitOfWork(engine), guild_id=settings.guild_id),
+                service=prosecutor,
             )
         async with (
             bot,

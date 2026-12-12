@@ -16,7 +16,6 @@ from .court_appeal_models import (
 )
 from .court_cases import PostgresCourtCaseRepository
 from .court_case_models import CourtActDecisionRow, CourtHearingRow
-from .government_models import ElectionPollSourceRow, ImpeachmentProtocolRow
 from .ledger import PostgresLedgerRepository
 from .ledger_models import FinancialTransactionRow
 from .models import GuildRow
@@ -219,17 +218,7 @@ class PostgresCourtAppealRepository(PostgresCourtCaseRepository):
         return await self._require_appeal(confirmation.guild_id, confirmation.case_id)
 
     async def appeal_source_in_use(self, local_guild_id: int, source_url: str) -> bool:
-        appeal = select(CourtAppealOpeningRow.case_id).where(
-            CourtAppealOpeningRow.guild_id == local_guild_id, CourtAppealOpeningRow.source_url == source_url,
-        ).exists()
-        election = select(ElectionPollSourceRow.election_id).where(
-            ElectionPollSourceRow.guild_id == local_guild_id, ElectionPollSourceRow.source_url == source_url,
-        ).exists()
-        impeachment = select(ImpeachmentProtocolRow.impeachment_id).where(
-            ImpeachmentProtocolRow.guild_id == local_guild_id,
-            func.civitas_election_source_key(ImpeachmentProtocolRow.source_url) == source_url,
-        ).exists()
-        return bool(await self._session.scalar(select(or_(appeal, election, impeachment))))
+        return await self._source_in_use(local_guild_id, source_url)
 
     async def _require_appeal(self, local_guild_id: int, case_id: int) -> CourtAppeal:
         row = (await self._session.execute(_appeal_query(

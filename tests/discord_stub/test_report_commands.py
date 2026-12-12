@@ -17,6 +17,7 @@ def _sample_report():
     return SimpleNamespace(
         window=SimpleNamespace(week_start=date(2026, 11, 9), starts_at=starts_at),
         as_of=datetime(2026, 11, 16, tzinfo=UTC),
+        daily_balances=(8150, 8120, 8190, 8194, 8214, 8184, 8219),
         opening_balance=8000, closing_balance=8219, available_cash=8189, cash_reserved=30,
         open_escrow=10, total_income=279, company_fees=150, sales_tax=20, asset_sales=70, asset_resale_tax=4, court_fines=35,
         treasury_issuance=0, other_income=0, total_expenses=60, npc_payouts=30, contract_payouts=30,
@@ -104,9 +105,11 @@ async def test_report_in_wrong_guild_returns_private_denial_without_reading_data
 
 
 @pytest.mark.asyncio
-async def test_weekly_delivery_uses_bilingual_aggregates_and_reuses_nonce_after_error():
+@pytest.mark.parametrize("attach", [True, False])
+async def test_weekly_delivery_uses_bilingual_aggregates_and_reuses_nonce_after_error(attach):
     channel = Mock(spec=discord.TextChannel)
-    channel.guild = SimpleNamespace(id=GUILD_ID)
+    channel.guild = SimpleNamespace(id=GUILD_ID, me=Mock())
+    channel.permissions_for.return_value = discord.Permissions(attach_files=attach)
     channel.id = CHANNEL_ID
     channel.send = AsyncMock(side_effect=[RuntimeError("temporary"), SimpleNamespace(id=900)])
     client = SimpleNamespace(get_channel=Mock(return_value=None), fetch_channel=AsyncMock(return_value=channel))
@@ -117,6 +120,10 @@ async def test_weekly_delivery_uses_bilingual_aggregates_and_reuses_nonce_after_
     assert await _send_report(client, delivery, guild_id=GUILD_ID, currency_symbol="₵") == 900
 
     first, second = [call.kwargs for call in channel.send.await_args_list]
+    assert ("file" in second) == attach
+    if attach:
+        assert second["embed"].image.url == "attachment://civitas.png"
+        assert second["file"] is not first["file"]
     assert first["nonce"] == second["nonce"] and len(first["nonce"]) <= 25
     assert second["embed"].title == "Отчёт казны / Treasury report"
     body = "\n".join(field.value for field in second["embed"].fields)

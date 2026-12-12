@@ -85,6 +85,10 @@ class JobsRepository(WalletRepository, Protocol):
         self, guild_id: int, now: datetime, limit: int, *, offset: int = 0,
     ) -> tuple[JobTask, ...]: ...
 
+    async def list_claimed_tasks(
+        self, guild_id: int, citizen_id: int, limit: int, *, offset: int,
+    ) -> tuple[tuple[JobTask, JobClaimStatus], ...]: ...
+
     async def list_submitted_task_ids(self, guild_id: int, limit: int, *, offset: int = 0) -> tuple[int, ...]: ...
 
     async def get_task(self, guild_id: int, task_id: int, *, lock: bool = False) -> JobTask | None: ...
@@ -192,15 +196,25 @@ class JobService:
             await self._verified_citizen(repository, user_id)
             return await repository.list_available_tasks(self._guild_id, self._clock(), JOBS_PAGE_SIZE, offset=offset)
 
+    async def list_my_tasks(
+        self, guild_id: int | None, user_id: int, *, page: int = 1,
+    ) -> tuple[tuple[JobTask, JobClaimStatus], ...]:
+        await self._authorize(guild_id, user_id)
+        offset = _page_offset(page)
+        async with self._unit_of_work() as repository:
+            citizen = await self._verified_citizen(repository, user_id)
+            return await repository.list_claimed_tasks(citizen.guild_id, citizen.id, JOBS_PAGE_SIZE, offset=offset)
+
     async def get_task_details(self, guild_id: int | None, user_id: int, task_id: int) -> JobDetail:
         await self._authorize(guild_id, user_id)
         async with self._unit_of_work() as repository:
             citizen = await self._verified_citizen(repository, user_id)
             task = await self._task(repository, task_id)
             claim = await repository.get_claim(task.id)
+            available = claim is None and task.expires_at > self._clock()
             if claim is not None and claim.citizen_id != citizen.id and user_id not in self._staff_user_ids:
                 claim = None
-            return JobDetail(task, claim)
+            return JobDetail(task, claim, available=available)
 
     async def list_submitted_task_ids(self, guild_id: int | None, user_id: int, *, page: int = 1) -> tuple[int, ...]:
         await self._authorize_staff(guild_id, user_id)

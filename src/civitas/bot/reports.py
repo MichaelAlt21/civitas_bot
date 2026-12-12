@@ -6,15 +6,18 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from functools import partial
 from hashlib import blake2s
 from typing import TYPE_CHECKING
 
 import discord
 from discord import app_commands
 
+from .controls import Actions
+from .graphics import artwork, attach_image, treasury as treasury_chart
 from .localization import command_description, message
 
-from .responses import proportion_bar
+from .responses import navigation, proportion_bar, via_menu
 
 if TYPE_CHECKING:
     from civitas.app.reports import ReportService
@@ -90,10 +93,16 @@ def add_report_commands(
         if interaction.guild_id != guild_scope.id:
             await interaction.response.send_message(message(interaction.locale, "access.wrong_guild"), ephemeral=True)
             return
-        await interaction.response.defer(thinking=True)
-        view = await service.get_report(interaction.guild_id, previous=previous)
+        private = via_menu(interaction)
+        await interaction.response.defer(thinking=True, **({"ephemeral": True} if private else {}))
+        snapshot = await service.get_report(interaction.guild_id, previous=previous)
+        embed = _report_embed(snapshot, currency_symbol, interaction.locale)
+        files = await artwork(interaction, embed, partial(treasury_chart, interaction.locale, snapshot, currency_symbol))
+        panel = Actions(interaction, public=not private)
+        panel.button("art.this_week" if previous else "art.previous", partial(report.callback, previous=not previous))
         await interaction.followup.send(
-            embed=_report_embed(view, currency_symbol, interaction.locale), allowed_mentions=_NO_MENTIONS,
+            embed=embed, allowed_mentions=_NO_MENTIONS, view=navigation(interaction, panel), **files,
+            **({"ephemeral": True} if private else {}),
         )
 
 
@@ -107,10 +116,12 @@ async def _send_report(
         raise ValueError("Treasury report channel must be a text channel in the configured guild")
     nonce_key = f"treasury:{guild_id}:{channel.id}:{delivery.report.window.week_start.isoformat()}"
     nonce = blake2s(nonce_key.encode("ascii"), digest_size=12).hexdigest()
-    sent = await channel.send(
-        embed=_report_embed(delivery.report, currency_symbol, discord.Locale.russian, bilingual=True),
-        allowed_mentions=_NO_MENTIONS, nonce=nonce,
-    )
+    embed = _report_embed(delivery.report, currency_symbol, discord.Locale.russian, bilingual=True)
+    me = getattr(channel.guild, "me", None)
+    files = {}
+    if me is not None and channel.permissions_for(me).attach_files:
+        files = await attach_image(embed, partial(treasury_chart, None, delivery.report, currency_symbol))
+    sent = await channel.send(embed=embed, allowed_mentions=_NO_MENTIONS, nonce=nonce, **files)
     return sent.id
 
 

@@ -19,6 +19,7 @@ from civitas.app.court import CourtError, CourtErrorReason, CourtService
 from civitas.app.court_appeals import AppealOutcome, CourtAppealError, CourtAppealService
 from civitas.app.court_cases import (
     AdministrativeOutcome,
+    AppealStatus,
     CaseKind,
     CaseSummary,
     CourtCaseError,
@@ -355,6 +356,15 @@ async def test_only_prosecutor_can_file_charge_under_confirmed_law_in_force_at_e
     assert await cases.approve_case_substitute(GUILD, DEPUTY_2, proposal, role="PROSECUTOR")
     assert await cases.case(GUILD, CERTIFIER, conflicted.id) == (conflicted, True)
     hearing = clock.now + timedelta(hours=1)
+    admission = AdmissionService(PostgresAdmissionUnitOfWork(pg_engine), guild_id=GUILD)
+    await admission.set_allowed(GUILD, PRESIDENT, administrator=True, target_user_id=CERTIFIER,
+                                allowed=False, reason="Temporary representative unavailable")
+    paused, readable, can_judge = await cases.case_access(GUILD, NOMINEE, conflicted.id)
+    assert paused.paused and readable and not can_judge
+    with pytest.raises(CourtCaseError, match="^paused$"):
+        await cases.schedule_hearing(GUILD, NOMINEE, conflicted.id, hearing_at=hearing.isoformat(),
+                                     idempotency_key="paused-hearing")
+    await admission.set_allowed(GUILD, PRESIDENT, administrator=True, target_user_id=CERTIFIER, allowed=True)
     await cases.schedule_hearing(
         GUILD, NOMINEE, conflicted.id, hearing_at=hearing.isoformat(),
         idempotency_key="hearing-with-state-substitute",
@@ -525,6 +535,15 @@ async def test_substitute_judge_requires_two_signatures_and_has_case_scope(pg_en
     with pytest.raises(CourtCaseError, match="^invalid_request$"):
         await cases.propose_case_judge(GUILD, PRESIDENT, case.id, RECORDER, idempotency_key="substitute")
     assert (await cases.case(GUILD, OBSERVER, case.id))[1]
+    admission = AdmissionService(PostgresAdmissionUnitOfWork(pg_engine), guild_id=GUILD)
+    await admission.set_allowed(GUILD, PRESIDENT, administrator=True, target_user_id=OBSERVER,
+                                allowed=False, reason="Temporary judge unavailable")
+    assert (await cases.case(GUILD, PRESIDENT, case.id))[0].paused
+    assert not (await cases.case(GUILD, PRESIDENT, other.id))[0].paused
+    with pytest.raises(CitizenshipAccessError):
+        await cases.schedule_hearing(GUILD, OBSERVER, case.id, **hearing)
+    await admission.set_allowed(GUILD, PRESIDENT, administrator=True, target_user_id=OBSERVER, allowed=True)
+    assert not (await cases.case(GUILD, PRESIDENT, case.id))[0].paused
     with pytest.raises(CourtCaseError, match="^judge_required$"):
         await cases.schedule_hearing(GUILD, OBSERVER, other.id, **hearing)
     updated = await cases.schedule_hearing(GUILD, OBSERVER, case.id, **hearing)
@@ -846,6 +865,7 @@ async def test_only_disinterested_judge_can_deny_challenge_after_hearing_once(pg
         cases.decide_challenge(GUILD, NOMINEE, filed.id, **proposed),
     )
     assert first == repeated == await cases.decision(GUILD, filed.id)
+    assert await cases.ruling_judge(GUILD, filed.id) == NOMINEE
     assert first.case_id == filed.id and first.revision_id == law.id
     assert first.outcome is AdministrativeOutcome.DENIED and first.decided_at == hearing_at
     assert first.reason == proposed["reason"]
@@ -1049,6 +1069,9 @@ async def test_seven_player_rehearsal_can_certify_criminal_appeal(pg_engine, cou
         GUILD, OBSERVER, respondent_user_id=PRESIDENT, law_revision_id=law.id,
         occurred_at=clock.now.isoformat(), statement="Rehearsal charge", idempotency_key="rehearsal-charge",
     )
+    assert (await cases.case_access(GUILD, NOMINEE, case.id))[2]
+    assert not (await cases.case_access(GUILD, PRESIDENT, case.id))[2]
+    assert not (await cases.case_access(GUILD, OBSERVER, case.id))[2]
     hearing = clock.now + timedelta(hours=1)
     await cases.schedule_hearing(
         GUILD, NOMINEE, case.id, hearing_at=hearing.isoformat(), idempotency_key="rehearsal-hearing",
@@ -1064,10 +1087,21 @@ async def test_seven_player_rehearsal_can_certify_criminal_appeal(pg_engine, cou
         poll_hosts={"discord.com"},
     )
     await appeals.file(GUILD, PRESIDENT, case.id)
-    opened = await appeals.open(GUILD, RECORDER, case.id, source_url=f"https://discord.com/channels/{GUILD}/701/900")
+    poll = f"https://discord.com/channels/{GUILD}/701/900"
+    with pytest.raises(CourtAppealError, match="invalid_source"):
+        await appeals.open(GUILD, RECORDER, case.id, source_url=f"https://discord.com/channels/{GUILD+1}/701/900")
+    opened = await appeals.open(GUILD, RECORDER, case.id, source_url=poll + "?view=1")
+    assert opened.source_url == poll
+    assert await appeals.open(GUILD, RECORDER, case.id, source_url=poll) == opened
     clock.now = opened.closes_at
-    await appeals.record(GUILD, RECORDER, case.id, round_number=1, participants=4, votes_to_cancel=3)
+    tally = await appeals.record(GUILD, RECORDER, case.id, round_number=1, participants=4, votes_to_cancel=3)
+    assert await appeals.review_tally(GUILD, CERTIFIER, case.id) == tally
+    with pytest.raises(CourtAppealError, match="independent_confirmation"):
+        await appeals.review_tally(GUILD, RECORDER, case.id)
+    with pytest.raises(CourtAppealError, match="commissioner_required"):
+        await appeals.review_tally(GUILD, PRESIDENT, case.id)
     result = await appeals.confirm(GUILD, CERTIFIER, case.id, round_number=1)
+    assert (await cases.case(GUILD, PRESIDENT, case.id))[0].appeal_status == AppealStatus.OVERTURNED
     assert result.outcome is AppealOutcome.OVERTURNED
 
 
@@ -1616,6 +1650,7 @@ async def test_appeal_gets_one_extension_and_keeps_suspension_after_final_no_quo
     await appeals.record(GUILD, CERTIFIER, decision.case_id, round_number=1, participants=2, votes_to_cancel=2)
     clock.now += timedelta(minutes=5)
     extended = await appeals.confirm(GUILD, OBSERVER, decision.case_id, round_number=1)
+    assert (await cases.case(GUILD, PRESIDENT, decision.case_id))[0].appeal_status == AppealStatus.PENDING
     assert extended.round_number == 2 and extended.outcome is None
     assert extended.closes_at == clock.now + timedelta(hours=24)
     assert extended.source_url == opened.source_url and extended.quorum == opened.quorum
@@ -1629,6 +1664,9 @@ async def test_appeal_gets_one_extension_and_keeps_suspension_after_final_no_quo
     final = await appeals.confirm(GUILD, OBSERVER, decision.case_id, round_number=2)
     assert final.round_number == 2 and final.closes_at == extended.closes_at
     assert final.outcome is AppealOutcome.NO_QUORUM and final.resolved_at == clock.now
+    assert [entry.appeal_status for entry in await cases.list_cases(GUILD) if entry.id == decision.case_id] == [
+        AppealStatus.NO_QUORUM,
+    ]
     assert (final.participants, final.votes_to_cancel) == (1, 1)
     assert await laws.show(GUILD, current.code) == original
     assert await cases.list_returns(GUILD, ActKind.LAW) == (decision,)

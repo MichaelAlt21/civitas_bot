@@ -175,6 +175,11 @@ class PrivateJobService:
             )
 
     async def get_job(self, guild_id: int | None, user_id: int, job_id: int) -> PrivateJob:
+        job, _ = await self.job_access(guild_id, user_id, job_id)
+        return job
+
+    async def job_access(self, guild_id: int | None, user_id: int, job_id: int) -> tuple[PrivateJob, int]:
+        """Return the authorized job and the viewer's internal citizen ID."""
         await self._authorize(guild_id, user_id)
         async with self._unit_of_work() as repository:
             viewer = await self._citizen(repository, user_id)
@@ -186,8 +191,31 @@ class PrivateJobService:
                     or (job.status in _OVERDUE_REVIEWABLE and self._clock() >= job.deadline)
                 ))
             ):
-                return job
+                return job, viewer.id
             raise PrivateJobError(PrivateJobErrorReason.NOT_JOB_PARTY)
+
+    def available_actions(self, job: PrivateJob, user_id: int, viewer_id: int | None) -> set[str]:
+        """Describe an authorized card. Writes recheck permissions on the locked job."""
+        owner = viewer_id == job.owner_citizen_id
+        worker = user_id == job.worker_discord_user_id
+        arbiter = viewer_id is not None and user_id in self._arbiter_user_ids and not (owner or worker)
+        overdue = self._clock() >= job.deadline
+        can_intervene = owner or worker or (arbiter and overdue)
+        actions = set()
+        if job.status == PrivateJobStatus.OPEN and not owner and not overdue:
+            actions.add("claim")
+        if job.status == PrivateJobStatus.CLAIMED and worker and not overdue:
+            actions.add("submit")
+        if job.status in (PrivateJobStatus.OPEN, PrivateJobStatus.CLAIMED) and can_intervene:
+            actions.add("cancel")
+        if job.status == PrivateJobStatus.SUBMITTED:
+            if owner:
+                actions.add("accept")
+            if can_intervene:
+                actions.add("dispute")
+        if job.status == PrivateJobStatus.DISPUTED and arbiter:
+            actions.add("resolve")
+        return actions
 
     async def claim_job(self, guild_id: int | None, user_id: int, job_id: int) -> PrivateJob:
         async with self._action(guild_id, user_id, job_id) as (repository, actor, job, _):

@@ -41,6 +41,13 @@ class MeritsOutcome(StrEnum):
     ACQUITTED = "ACQUITTED"
 
 
+class AppealStatus(StrEnum):
+    PENDING = "PENDING"
+    UPHELD = "UPHELD"
+    NO_QUORUM = "NO_QUORUM"
+    OVERTURNED = "OVERTURNED"
+
+
 class CourtFineStatus(StrEnum):
     PENDING = "pending"
     HELD = "held"
@@ -95,6 +102,8 @@ class CourtCase:
     act_kind: ActKind | None = None
     administrative_outcome: AdministrativeOutcome | None = None
     merits_outcome: MeritsOutcome | None = None
+    appeal_status: AppealStatus | None = None
+    paused: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -107,9 +116,12 @@ class CaseSummary:
     act_kind: ActKind | None = None
     administrative_outcome: AdministrativeOutcome | None = None
     merits_outcome: MeritsOutcome | None = None
+    appeal_status: AppealStatus | None = None
+    paused: bool = False
 
 
 class CourtCaseErrorReason(StrEnum):
+    PAUSED = "paused"
     SUBSTITUTE_NOT_ALLOWED = "substitute_not_allowed"
     INVALID_REQUEST = "invalid_request"
     INVALID_STATEMENT = "invalid_statement"
@@ -161,6 +173,7 @@ class CourtCaseRepository(Protocol):
 
     async def find_case(self, guild_id: int, request_key: str) -> CourtCase | None: ...
     async def add_case(self, case: CourtCase, request_key: str) -> CourtCase: ...
+    async def ruling_judge(self, discord_guild_id: int, case_id: int) -> int | None: ...
     async def get_case(self, discord_guild_id: int, case_id: int) -> CourtCase | None: ...
     async def list_cases(self, discord_guild_id: int, *, limit: int, offset: int) -> tuple[CourtCase, ...]: ...
     async def schedule_hearing(
@@ -218,7 +231,7 @@ def _check_number(value: int, reason: CourtCaseErrorReason) -> None:
 def _summary(case: CourtCase) -> CaseSummary:
     return CaseSummary(
         case.id, case.kind, case.law_revision_id, case.filed_at, case.hearing_at, case.act_kind,
-        case.administrative_outcome, case.merits_outcome,
+        case.administrative_outcome, case.merits_outcome, case.appeal_status, case.paused,
     )
 
 
@@ -333,6 +346,13 @@ class CourtCaseService:
             return await repository.add_case(record, idempotency_key)
 
     async def case(self, guild_id: int | None, user_id: int, case_id: int) -> tuple[CourtCase | CaseSummary, bool]:
+        record, readable, _ = await self.case_access(guild_id, user_id, case_id)
+        return record, readable
+
+    async def case_access(
+        self, guild_id: int | None, user_id: int, case_id: int,
+    ) -> tuple[CourtCase | CaseSummary, bool, bool]:
+        """Resolve the visible record, statement access and judicial controls together."""
         self._require_guild(guild_id)
         _check_number(case_id, CourtCaseErrorReason.NOT_FOUND)
         if not is_discord_id(user_id):
@@ -340,7 +360,7 @@ class CourtCaseService:
         async with self._unit_of_work() as repository:
             record = await self._require_case(repository, case_id)
             if user_id == record.respondent_user_id or (not record.for_state and user_id == record.filer_user_id):
-                return record, True
+                return record, True, False
             actor = await self._eligible_citizen(repository, user_id)
             if actor is not None:
                 now = self._now()
@@ -350,11 +370,11 @@ class CourtCaseService:
                     substitute_id is None and judge is not None and judge.candidate_citizen_id == actor.id
                     and not await repository.is_recused(record, "JUDGE", actor.id)
                 ):
-                    return record, True
+                    return record, True, not record.paused and not await self._has_judicial_conflict(repository, record, actor.id)
                 if record.for_state or record.against_state:
                     if await self._state_representative(repository, record) == actor.id:
-                        return record, True
-            return _summary(record), False
+                        return record, True, False
+            return _summary(record), False, False
 
     async def list_cases(self, guild_id: int | None, *, page: int = 1) -> tuple[CaseSummary, ...]:
         self._require_guild(guild_id)
@@ -471,6 +491,13 @@ class CourtCaseService:
             if actor is None:
                 raise CitizenshipAccessError(AccessDeniedReason.NOT_ALLOWED)
             return await repository.get_fine_status(actor.guild_id, case_id, actor.id)
+
+    async def ruling_judge(self, guild_id: int | None, case_id: int) -> int | None:
+        """Discord identity of the judge who signed this public ruling, including substitutes."""
+        self._require_guild(guild_id)
+        _check_number(case_id, CourtCaseErrorReason.NOT_FOUND)
+        async with self._unit_of_work() as repository:
+            return await repository.ruling_judge(self._guild_id, case_id)
 
     async def decision(self, guild_id: int | None, case_id: int) -> AdministrativeDecision | MeritsDecision | None:
         self._require_guild(guild_id)
@@ -641,6 +668,8 @@ class CourtCaseService:
         authorized_id = substitute_id if substitute_id is not None else judge.candidate_citizen_id if judge else None
         if actor.id != authorized_id:
             raise CourtCaseError(CourtCaseErrorReason.JUDGE_REQUIRED)
+        if record.paused:
+            raise CourtCaseError(CourtCaseErrorReason.PAUSED)
         if await self._has_judicial_conflict(repository, record, actor.id):
             raise CourtCaseError(CourtCaseErrorReason.CONFLICT_OF_INTEREST)
         return record

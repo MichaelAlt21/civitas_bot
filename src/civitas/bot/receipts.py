@@ -13,6 +13,7 @@ from civitas.app.citizens import CitizenshipAccessError
 from civitas.app.receipts import ReceiptService, ReceiptUndeliverable
 from civitas.domain.receipts import ReceiptDelivery
 
+from .responses import send_private_lines
 from .localization import command_description, language_for_locale, message, transaction_label
 
 logger = logging.getLogger(__name__)
@@ -41,7 +42,7 @@ def add_receipt_commands(
             key = f"access.{error.reason.value}"
         else:
             key = "wallet.receipts.enabled" if enabled else "wallet.receipts.disabled"
-        await interaction.followup.send(message(locale, key), ephemeral=True, allowed_mentions=_NO_MENTIONS)
+        await send_private_lines(interaction, message(locale, key))
 
     @wallet.command(name="receipt", description=command_description("wallet.receipt"))
     @app_commands.describe(transaction_id=command_description("wallet.receipt.transaction_id"))
@@ -62,7 +63,7 @@ def add_receipt_commands(
                 )
                 label = transaction_label(locale, receipt.kind, receipt.delta)
                 reply = f"{reference}\n{label}: {receipt.delta:+d} {currency_symbol}"
-        await interaction.followup.send(reply, ephemeral=True, allowed_mentions=_NO_MENTIONS)
+        await send_private_lines(interaction, reply, title=message(locale, "wallet.receipts.title"))
 
 
 async def _send_receipt(client: discord.Client, receipt: ReceiptDelivery) -> int:

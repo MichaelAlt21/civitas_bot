@@ -271,44 +271,51 @@ class PostgresGovernmentRepository(PostgresPrivateJobRepository):
         )
         return bool(await self._session.scalar(select(active.exists())))
 
+    async def _source_in_use(
+        self, guild_id: int, source_url: str, *, election_id: int | None = None, impeachment_id: int | None = None,
+    ) -> bool:
+        """Check all three registries under the same guild lock, including pre-normalization links."""
+        def matches(column):
+            key = func.civitas_election_source_key(column)
+            if source_url.startswith("https://discord.com/channels/"):
+                key = func.regexp_replace(
+                    func.split_part(key, "?", 1), r"^https://((canary|ptb|www)\.)?discord(app)?\.com/",
+                    "https://discord.com/",
+                )
+            return key == source_url
+
+        election = select(ElectionPollSourceRow.election_id).where(
+            ElectionPollSourceRow.guild_id == guild_id, matches(ElectionPollSourceRow.source_url),
+        )
+        if election_id is not None:
+            election = election.where(ElectionPollSourceRow.election_id != election_id)
+        impeachment = select(ImpeachmentProtocolRow.impeachment_id).where(
+            ImpeachmentProtocolRow.guild_id == guild_id, matches(ImpeachmentProtocolRow.source_url),
+        )
+        if impeachment_id is not None:
+            impeachment = impeachment.where(ImpeachmentProtocolRow.impeachment_id != impeachment_id)
+        appeal = select(CourtAppealOpeningRow.case_id).where(
+            CourtAppealOpeningRow.guild_id == guild_id, matches(CourtAppealOpeningRow.source_url),
+        )
+        return bool(await self._session.scalar(select(or_(election.exists(), impeachment.exists(), appeal.exists()))))
+
     async def bind_poll_source(self, guild_id: int, election_id: int, source_url: str) -> bool:
         await self.lock_election_cycle(guild_id)
-        if (await self._impeachment_source_owner(guild_id, source_url) is not None
-                or await self._appeal_source_owner(guild_id, source_url) is not None):
+        if await self._source_in_use(guild_id, source_url, election_id=election_id):
             return False
-        inserted = await self._session.scalar(
+        await self._session.execute(
             pg_insert(ElectionPollSourceRow).values(
                 guild_id=guild_id, election_id=election_id, source_url=source_url,
-            ).on_conflict_do_nothing().returning(ElectionPollSourceRow.election_id)
+            ).on_conflict_do_nothing()
         )
-        if inserted is not None:
-            return True
         owner = await self._session.scalar(select(ElectionPollSourceRow.election_id).where(
             ElectionPollSourceRow.guild_id == guild_id, ElectionPollSourceRow.source_url == source_url,
         ))
         return owner == election_id
 
-    async def _impeachment_source_owner(self, guild_id: int, source_url: str) -> int | None:
-        return await self._session.scalar(select(ImpeachmentProtocolRow.impeachment_id).where(
-            ImpeachmentProtocolRow.guild_id == guild_id,
-            func.civitas_election_source_key(ImpeachmentProtocolRow.source_url) == source_url,
-        ))
-
-    async def _appeal_source_owner(self, guild_id: int, source_url: str) -> int | None:
-        return await self._session.scalar(select(CourtAppealOpeningRow.case_id).where(
-            CourtAppealOpeningRow.guild_id == guild_id, CourtAppealOpeningRow.source_url == source_url,
-        ))
-
     async def bind_impeachment_source(self, guild_id: int, impeachment_id: int, source_url: str) -> bool:
-        """Hold the guild cycle lock until the caller inserts the protocol."""
         await self.lock_election_cycle(guild_id)
-        election_owner = await self._session.scalar(select(ElectionPollSourceRow.election_id).where(
-            ElectionPollSourceRow.guild_id == guild_id, ElectionPollSourceRow.source_url == source_url,
-        ))
-        if election_owner is not None or await self._appeal_source_owner(guild_id, source_url) is not None:
-            return False
-        owner = await self._impeachment_source_owner(guild_id, source_url)
-        return owner is None or owner == impeachment_id
+        return not await self._source_in_use(guild_id, source_url, impeachment_id=impeachment_id)
 
     async def create_election(self, election: Election) -> Election | None:
         # Certification locks the election before the guild. A visible active

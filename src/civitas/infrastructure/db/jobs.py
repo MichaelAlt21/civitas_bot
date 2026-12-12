@@ -67,6 +67,22 @@ class PostgresJobsRepository(PostgresLedgerRepository):
         )
         return tuple(_to_task(row) for row in rows)
 
+    async def list_claimed_tasks(
+        self, guild_id: int, citizen_id: int, limit: int, *, offset: int,
+    ) -> tuple[tuple[JobTask, JobClaimStatus], ...]:
+        rows = await self._session.execute(
+            select(WorkTaskRow, WorkClaimRow.status)
+            .join(WorkClaimRow, WorkClaimRow.task_id == WorkTaskRow.id)
+            .where(
+                WorkTaskRow.guild_id == guild_id, WorkClaimRow.guild_id == guild_id,
+                WorkClaimRow.citizen_id == citizen_id,
+            )
+            .order_by(WorkClaimRow.id.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        return tuple((_to_task(task), JobClaimStatus(status)) for task, status in rows)
+
     async def list_submitted_task_ids(self, guild_id: int, limit: int, *, offset: int = 0) -> tuple[int, ...]:
         rows = await self._session.scalars(
             select(WorkClaimRow.task_id)

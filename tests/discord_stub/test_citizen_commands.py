@@ -70,6 +70,7 @@ async def test_setup_syncs_commands_only_in_configured_guild(monkeypatch):
         "start",
         "citizen",
         "profile",
+        "menu",
         "help",
     }
     assert get_command(bot, "register").qualified_name == "citizen register"
@@ -100,8 +101,8 @@ async def test_start_links_registration_and_profile():
     interaction.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
     response = interaction.edit_original_response.await_args
     assert response.kwargs["view"].register_button.label == "Стать гражданином"
-    assert "/citizen register" in response.kwargs["content"]
-    assert "/profile" in response.kwargs["content"]
+    assert "/menu" in response.kwargs["content"]
+    assert "Профиль" in response.kwargs["content"]
 
 
 @pytest.mark.asyncio
@@ -192,7 +193,9 @@ async def test_english_registration_and_profile(locale):
 
     profile = fake_interaction(locale=locale)
     await get_command(bot, "profile").callback(profile)
-    profile.followup.send.assert_awaited_once_with("Citizenship status: verified.", ephemeral=True)
+    profile.followup.send.assert_awaited_once_with(
+        "Citizen № 000001 · Registered 11.11.2026 UTC\nCitizenship status: verified.", ephemeral=True,
+    )
 
 
 @pytest.mark.asyncio
@@ -227,7 +230,7 @@ async def test_register_defers_then_shows_private_outcome(outcome, expected):
 @pytest.mark.parametrize(
     ("record", "expected"),
     [
-        (None, "/citizen register"),
+        (None, "/menu"),
         (citizen_record(CitizenStatus.SUSPENDED), "приостановлено"),
     ],
 )

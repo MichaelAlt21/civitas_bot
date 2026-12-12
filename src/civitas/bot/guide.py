@@ -3,11 +3,12 @@
 import discord
 from discord import app_commands
 
+from .controls import component_error
 from .localization import message
 
 
 _SECTIONS = {
-    "citizen": {"start", "citizen", "profile", "help"},
+    "citizen": {"menu", "start", "citizen", "profile", "help"},
     "wallet": {"wallet"},
     "jobs": {"jobs", "work"},
     "market": {"market", "company", "assets"},
@@ -15,25 +16,51 @@ _SECTIONS = {
     "court": {"court", "prosecutor", "law", "decree"},
 }
 _PAGE_SIZE = 8
+# Only direct, read-only entry points. Each still checks access on the current interaction.
+_SHORTCUTS = {
+    "citizen": {"menu": "home", "profile": "profile"},
+    "wallet": {"wallet balance": "balance", "wallet history": "history"},
+    "jobs": {"jobs list": "jobs", "work list": "work", "work mine": "work_mine"},
+    "market": {"market list": "offers", "market order": "orders", "assets catalog": "catalog",
+               "assets mine": "owned", "assets resale": "resale"},
+    "government": {"election results": "results", "treasury budget": "budget", "contracts list": "contracts"},
+    "court": {"court case list": "cases", "law list": "law", "decree list": "decree"},
+    "staff": {"jobs staff review": "queue", "election commission active": "active"},
+}
+
+
+def staff_scope(name: str) -> str | None:
+    """Use the same visibility rule in the command directory and the interactive menu."""
+    if name in {"court appeal open", "court appeal record", "court appeal voters", "court appeal confirm"}:
+        return "election commission"
+    words = name.split()
+    if words[0] == "admin" or len(words) > 2 and words[1] in {"staff", "commission"}:
+        return " ".join(words[:2])
+    return None
 
 
 class CommandGuide(discord.ui.View):
-    def __init__(self, commands, command_ids, locale, office_commands):
+    def __init__(self, commands, command_ids, locale, office_commands, *, owner=None):
         super().__init__(timeout=600)
         self.locale = locale
+        self.owner = owner
         self.sections = {}
+        self.shortcuts = {}
+        self.buttons = []
         for section, roots in {**_SECTIONS, "staff": set()}.items():
             rows = []
             for command in commands:
                 words = command.qualified_name.split()
-                restricted = words[0] == "admin" or len(words) > 2 and words[1] in {"staff", "commission"}
+                restricted = staff_scope(command.qualified_name)
                 if restricted:
-                    if section != "staff" or " ".join(words[:2]) not in office_commands:
+                    if section != "staff" or restricted not in office_commands:
                         continue
                 elif words[0] not in roots:
                     continue
                 command_id = command_ids.get(words[0])
                 name = command.qualified_name
+                if name in _SHORTCUTS.get(section, {}):
+                    self.shortcuts[name] = command.callback
                 link = f"</{name}:{command_id}>" if command_id else f"`/{name}`"
                 description = command.description
                 localized = command._locale_description
@@ -52,7 +79,26 @@ class CommandGuide(discord.ui.View):
         self.previous.label = message(locale, "guide.previous")
         self.forward.label = message(locale, "guide.next")
 
+    async def interaction_check(self, interaction):
+        return self.owner == (interaction.guild_id, interaction.user.id)
+
+    async def on_error(self, interaction, error, item):
+        await component_error(interaction, error)
+
     def render(self):
+        for button in self.buttons:
+            self.remove_item(button)
+        self.buttons.clear()
+        for name, key in _SHORTCUTS.get(self.section, {}).items():
+            callback = self.shortcuts.get(name)
+            if callback is None:
+                continue
+            button = discord.ui.Button(
+                label=message(self.locale, f"ui.{key}"), style=discord.ButtonStyle.primary, row=2,
+            )
+            button.callback = callback
+            self.add_item(button)
+            self.buttons.append(button)
         rows = self.sections[self.section]
         start = self.page * _PAGE_SIZE
         pages = (len(rows) + _PAGE_SIZE - 1) // _PAGE_SIZE
@@ -99,5 +145,6 @@ async def show_guide(interaction, tree, guild_scope, command_ids, staff):
     office_commands = {prefix for prefix, members in staff.items() if interaction.user.id in members}
     if interaction.permissions.administrator:
         office_commands.update(("admin setup", "admin admission"))
-    view = CommandGuide(commands, command_ids, interaction.locale, office_commands)
+    view = CommandGuide(commands, command_ids, interaction.locale, office_commands,
+                        owner=(interaction.guild_id, interaction.user.id))
     await interaction.response.send_message(embed=view.render(), view=view, ephemeral=True)

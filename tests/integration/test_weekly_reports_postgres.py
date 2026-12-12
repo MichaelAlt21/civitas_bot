@@ -105,6 +105,8 @@ async def test_report_reconciles_cash_budget_reserves_and_private_escrow(pg_engi
     report = await reports.get_report(GUILD)
     assert report.as_of < paid.closed_at
     assert (report.opening_balance, report.closing_balance, report.available_cash) == (0, 8110, 8050)
+    assert report.daily_balances[-1] == report.closing_balance
+    assert 1 <= len(report.daily_balances) <= 7
     assert report.closing_balance == report.opening_balance + report.total_income - report.total_expenses
     assert (report.company_fees, report.sales_tax, report.asset_sales, report.treasury_issuance) == (150, 20, 70, 8000)
     assert (report.npc_payouts, report.contract_payouts, report.other_income, report.other_expenses) == (30, 100, 0, 0)

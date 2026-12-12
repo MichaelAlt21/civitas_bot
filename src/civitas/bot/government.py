@@ -5,16 +5,20 @@ import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from functools import partial
 
 import discord
 from discord import app_commands
 
 from civitas.app.citizens import CitizenshipAccessError, is_discord_id
 from civitas.app.government import GovernmentError, GovernmentErrorReason, GovernmentService
-from civitas.domain.government import CrisisResolution, Election, ElectionCancellation, Impeachment, OfficeKind, OfficeTerm
+from civitas.domain.government import CrisisResolution, Election, ElectionCancellation, ElectionStatus, Impeachment, OfficeKind, OfficeTerm
 
+from . import graphics
+from .portraits import Portrait, can_attach, portraits
+from .controls import Action, Actions, Field, Form
 from .localization import command_description, message
-from .responses import proportion_bar, send_lines, send_private_lines
+from .responses import proportion_bar, send_lines, send_private_lines, via_menu
 from .roles import safe_assignable_role, set_member_role
 
 logger = logging.getLogger(__name__)
@@ -204,18 +208,21 @@ def _impeachment_details(locale: discord.Locale, record: Impeachment) -> list[st
 
 async def _send_voter_page(
     interaction: discord.Interaction, snapshot: tuple[int, ...], *, page: int, record_id: int, title_key: str,
+    navigate: Action,
 ) -> None:
     locale = interaction.locale
     offset = (page - 1) * _VOTER_PAGE_SIZE
     ids = snapshot[offset:offset + _VOTER_PAGE_SIZE]
+    view = Actions(interaction)
+    view.pages(navigate, page, offset + len(ids) < len(snapshot))
     if not ids:
-        await send_private_lines(interaction, message(locale, "election.voters.empty", page=str(page)))
+        await send_private_lines(interaction, message(locale, "election.voters.empty", page=str(page)), view=view)
         return
     pages = (len(snapshot) + _VOTER_PAGE_SIZE - 1) // _VOTER_PAGE_SIZE
     await send_private_lines(
         interaction,
         message(locale, title_key, id=str(record_id), count=str(len(snapshot)), page=str(page), pages=str(pages)),
-        "```\n" + "\n".join(str(user_id) for user_id in ids) + "\n```",
+        "```\n" + "\n".join(str(user_id) for user_id in ids) + "\n```", view=view,
     )
 
 
@@ -239,6 +246,7 @@ async def _in_guild(interaction: discord.Interaction, guild_scope: discord.Objec
 
 def add_government_commands(
     tree: app_commands.CommandTree, *, guild_scope: discord.Object, government_service: GovernmentService,
+    court_service=None, prosecutor_service=None, senate_seats=0,
 ) -> None:
     government = app_commands.Group(name="government", description=command_description("government"))
     election = app_commands.Group(name="election", description=command_description("election"))
@@ -247,20 +255,68 @@ def add_government_commands(
     tree.add_command(government, guild=guild_scope)
     tree.add_command(election, guild=guild_scope)
 
+    async def result_chart(interaction, record):
+        if not record.protocol or record.is_cancelled or not can_attach(interaction):
+            return None
+        visible = graphics.candidate_rows(record)
+        people = await portraits(interaction, [uid for uid, _, _ in visible])
+        for tally in record.protocol.tallies:
+            fallback = f"{message(interaction.locale, 'card.citizen')} № {tally.candidate_citizen_id}"
+            people.setdefault(tally.candidate_discord_user_id, Portrait(fallback))
+        return partial(graphics.election, interaction.locale, record, people)
+
     @government.command(name="offices", description=command_description("government.offices"))
     async def offices(interaction: discord.Interaction) -> None:
         if not await _in_guild(interaction, guild_scope):
             return
-        await interaction.response.defer(thinking=True)
+        private = via_menu(interaction)
+        await interaction.response.defer(thinking=True, **({"ephemeral": True} if private else {}))
         locale = interaction.locale
         terms = await government_service.list_offices(interaction.guild_id, interaction.user.id)
-        if not terms:
-            await send_lines(interaction, message(locale, "government.offices.empty"), ephemeral=False)
+        rows = [_office_row(locale, term) for term in terms]
+        vacant = message(locale, "art.vacant")
+        seats = {term.seat: term.holder_discord_user_id
+                 for term in terms if term.office == OfficeKind.PARLIAMENT}
+        president = next((term.holder_discord_user_id for term in terms if term.office == OfficeKind.PRESIDENT), None)
+        offices_by_id = [(message(locale, "government.office.president"), president)]
+        if court_service and prosecutor_service:
+            judge = await court_service.current(interaction.guild_id)
+            prosecutor = await prosecutor_service.current(interaction.guild_id)
+            for key, uid in (("menu.judge", judge.candidate_user_id if judge else None),
+                             ("menu.prosecutor", prosecutor.subject_user_id if prosecutor else None)):
+                label = message(locale, key)
+                offices_by_id.append((label, uid))
+                rows.append(f"{label} · " + (f"<@{uid}>" if uid else vacant))
+        people = await portraits(interaction, [*seats.values(), *(uid for _, uid in offices_by_id)])
+
+        def portrait(uid):
+            return people.get(uid, Portrait(message(locale, "card.unknown"))) if uid else None
+
+        officials = [(label, portrait(uid)) for label, uid in offices_by_id]
+        senators = [(i, portrait(seats.get(i))) for i in sorted(set(range(1, senate_seats + 1)) | seats.keys())]
+        if not rows:
+            await send_lines(interaction, message(locale, "government.offices.empty"), ephemeral=private)
             return
         await send_lines(
-            interaction, message(locale, "government.offices.title"),
-            *(_office_row(locale, term) for term in terms), ephemeral=False,
+            interaction, message(locale, "government.offices.title"), *rows, ephemeral=private,
+            draw=partial(graphics.government, locale, officials, senators),
         )
+
+    async def private_result(click, election_id):
+        async with _commission_response(click):
+            record = await government_service.get_public_result(click.guild_id, click.user.id, election_id)
+            view = Actions(click)
+            if government_service.is_commissioner(click.user.id):
+                view.button("ui.inspect", partial(inspect_election.callback, election_id=record.id))
+            await send_private_lines(click, *_election_details(click.locale, record), view=view,
+                                     draw=await result_chart(click, record))
+
+    def election_menu(interaction, records, *, public=False):
+        broadcast = public and not via_menu(interaction)
+        view = Actions(interaction, public=broadcast)
+        view.select("ui.election", ((r.id, _election_row(interaction.locale, r)) for r in records),
+                    private_result if public else inspect_election.callback)
+        return view
 
     @election.command(name="results", description=command_description("election.results"))
     @app_commands.describe(election_id=command_description("election.id"))
@@ -269,7 +325,11 @@ def add_government_commands(
     ) -> None:
         if not await _in_guild(interaction, guild_scope):
             return
-        await interaction.response.defer(thinking=True)
+        private = via_menu(interaction)
+        if private:
+            await interaction.response.defer(thinking=True, ephemeral=True)
+        else:
+            await interaction.response.defer(thinking=True)
         locale = interaction.locale
         if election_id is not None:
             try:
@@ -277,35 +337,112 @@ def add_government_commands(
             except GovernmentError as error:
                 if error.reason not in (GovernmentErrorReason.ELECTION_NOT_FOUND, GovernmentErrorReason.RESULT_NOT_PUBLIC):
                     raise
-                await send_lines(interaction, message(locale, "election.error.result_not_public"), ephemeral=False)
+                await send_lines(interaction, message(locale, "election.error.result_not_public"), ephemeral=private)
                 return
-            await send_lines(interaction, *_election_details(locale, record), ephemeral=False)
+            await send_lines(interaction, *_election_details(locale, record), ephemeral=private,
+                             draw=await result_chart(interaction, record))
             return
 
         records = await government_service.list_results(interaction.guild_id, interaction.user.id)
         if not records:
-            await send_lines(interaction, message(locale, "election.results.empty"), ephemeral=False)
+            await send_lines(interaction, message(locale, "election.results.empty"), ephemeral=private)
             return
         await send_lines(
             interaction, message(locale, "election.results.title"),
             *(_election_row(locale, record, summarize_outcome=True) for record in records),
-            message(locale, "election.results.inspect_hint"), ephemeral=False,
+            message(locale, "election.results.inspect_hint"), ephemeral=private,
+            view=election_menu(interaction, records, public=True),
         )
+
+    async def choose_candidates(click, office, *, retry=None, replacement=None):
+        selection = Actions(click)
+        users = discord.ui.UserSelect(placeholder=message(click.locale, "ui.candidates"), max_values=25)
+        office_name = message(click.locale, f"government.office.{office.value.lower()}")
+        if retry or replacement:
+            office_name += f" · #{retry or replacement}"
+
+        async def selected(pick):
+            identifiers = tuple(user.id for user in users.values)
+            candidates = ", ".join(map(str, identifiers))
+
+            async def start(submission, reason):
+                await open_election.callback(
+                    submission, office.value, candidates, reason, retry_of_id=retry, replacement_of_id=replacement,
+                )
+
+            async def reason(request):
+                title = message(request.locale, "ui.open_vote", office=office_name)
+                if retry or replacement:
+                    key = "ui.retry_vote" if retry else "ui.replace_vote"
+                    title = f"{message(request.locale, key)} #{retry or replacement}"
+                await request.response.send_modal(Form(request, title, (Field("ui.reason"),), start))
+
+            preview = Actions(pick)
+            preview.button("ui.open", reason, style=discord.ButtonStyle.primary)
+            names = " · ".join(f"<@{i}>" for i in identifiers)
+            await pick.response.send_message(
+                f"**{office_name}** · {message(pick.locale, 'ui.review_members')}\n{names}",
+                view=preview, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
+            )
+
+        users.callback = selected
+        selection.add_item(users)
+        await click.response.send_message(
+            message(click.locale, "ui.nominees", office=office_name), view=selection, ephemeral=True,
+        )
+
+    def protocol_actions(interaction, record: Election):
+        view = Actions(interaction)
+        view.button("ui.voters", partial(voters.callback, election_id=record.id))
+        view.button("ui.refresh", partial(inspect_election.callback, election_id=record.id))
+        if record.is_political_crisis_open:
+            if record.crisis_resolution is None:
+                view.form("ui.crisis", resolve_crisis.callback, record.id, Field("ui.reason"))
+            else:
+                view.form("ui.end_crisis", confirm_crisis.callback, record.id, Field("ui.reason"))
+        elif record.is_cancelled:
+            view.button("ui.replace_vote", partial(choose_candidates, office=record.office, replacement=record.id))
+        elif record.failed and record.retry_of_id is None:
+            view.button("ui.retry_vote", partial(choose_candidates, office=record.office, retry=record.id))
+        elif record.certified_at is None:
+            if record.status in (ElectionStatus.OPEN, ElectionStatus.EXTENDED):
+                template = ", ".join(f"{i}=" for i in record.candidate_discord_user_ids)
+                view.form(
+                    "ui.protocol", record_protocol.callback, record.id,
+                    Field("ui.source", 500, default=record.protocol.source_url if record.protocol else None),
+                    Field("ui.participants", 10, number=True),
+                    Field("ui.tallies", 4000, paragraph=True, default=template if len(template) <= 4000 else None),
+                    Field("ui.reason"),
+                )
+            elif record.protocol is not None:
+                view.form("ui.certify", certify_election.callback, record.id, Field("ui.reason"),
+                          style=discord.ButtonStyle.success)
+            if record.cancellation is None:
+                view.form("ui.cancel_vote", cancel_election.callback, record.id, Field("ui.public_reason"),
+                          style=discord.ButtonStyle.danger)
+            else:
+                view.form("ui.confirm_cancel", confirm_cancellation.callback, record.id, Field("ui.reason"),
+                          style=discord.ButtonStyle.danger)
+        view.button("ui.active", active_elections.callback)
+        return view
 
     @commission.command(name="active", description=command_description("election.commission.active"))
     async def active_elections(interaction: discord.Interaction) -> None:
         async with _commission_response(interaction):
             locale = interaction.locale
             records = await government_service.list_unfinished_elections(interaction.guild_id, interaction.user.id)
+            view = election_menu(interaction, records)
+            for office in OfficeKind:
+                view.button(f"ui.open_{office.value.lower()}", partial(choose_candidates, office=office))
             if not records:
-                await send_private_lines(interaction, message(locale, "election.active.empty"))
+                await send_private_lines(interaction, message(locale, "election.active.empty"), view=view)
                 return
             await send_private_lines(
                 interaction, message(locale, "election.active.title"),
                 *(message(
                     locale, "election.active.row", election=_election_row(locale, record),
                     end=discord.utils.format_dt(record.extended_until or record.closes_at, style="f"),
-                ) for record in records), message(locale, "election.active.inspect_hint"),
+                ) for record in records), message(locale, "election.active.inspect_hint"), view=view,
             )
 
     @commission.command(name="voters", description=command_description("election.commission.voters"))
@@ -317,7 +454,10 @@ def add_government_commands(
     ) -> None:
         async with _commission_response(interaction):
             snapshot = await government_service.list_voter_snapshot(interaction.guild_id, interaction.user.id, election_id)
-            await _send_voter_page(interaction, snapshot, page=page, record_id=election_id, title_key="election.voters.title")
+            await _send_voter_page(
+                interaction, snapshot, page=page, record_id=election_id, title_key="election.voters.title",
+                navigate=partial(voters.callback, election_id=election_id),
+            )
 
     @commission.command(name="open", description=command_description("election.commission.open"))
     @app_commands.choices(office=_office_choices())
@@ -341,7 +481,9 @@ def add_government_commands(
                 idempotency_key=str(interaction.id), retry_of_id=retry_of_id,
                 replacement_of_id=replacement_of_id,
             )
-            await send_private_lines(interaction, *_election_details(interaction.locale, record))
+            await send_private_lines(
+                interaction, *_election_details(interaction.locale, record), view=protocol_actions(interaction, record),
+            )
 
     @commission.command(name="record", description=command_description("election.commission.record"))
     @app_commands.describe(
@@ -362,7 +504,9 @@ def add_government_commands(
                 interaction.guild_id, interaction.user.id, election_id, source_url=source_url,
                 participants=participants, tallies=_tallies(tally), reason=reason,
             )
-            await send_private_lines(interaction, *_election_details(interaction.locale, record))
+            await send_private_lines(
+                interaction, *_election_details(interaction.locale, record), view=protocol_actions(interaction, record),
+            )
 
     @commission.command(name="inspect", description=command_description("election.commission.inspect"))
     @app_commands.describe(election_id=command_description("election.id"))
@@ -379,7 +523,7 @@ def add_government_commands(
             cancellation = record.cancellation
             if cancellation is not None and cancellation.confirmed_at is None:
                 rows.extend((_cancellation_reply(locale, cancellation), _cancellation_reason(locale, cancellation)))
-            await send_private_lines(interaction, *rows)
+            await send_private_lines(interaction, *rows, view=protocol_actions(interaction, record))
 
     @commission.command(name="certify", description=command_description("election.commission.certify"))
     @app_commands.describe(election_id=command_description("election.id"), reason=command_description("election.reason"))
@@ -391,7 +535,9 @@ def add_government_commands(
             record = await government_service.certify_election(
                 interaction.guild_id, interaction.user.id, election_id, reason=reason,
             )
-            await send_private_lines(interaction, *_election_details(interaction.locale, record))
+            await send_private_lines(
+                interaction, *_election_details(interaction.locale, record), view=protocol_actions(interaction, record),
+            )
 
     @commission.command(name="resolve_crisis", description=command_description("election.commission.resolve_crisis"))
     @app_commands.describe(election_id=command_description("election.id"), reason=command_description("election.reason"))
@@ -457,16 +603,17 @@ def _add_impeachment_commands(
     ) -> None:
         if not await _in_guild(interaction, guild_scope):
             return
-        await interaction.response.defer(thinking=True)
+        private = via_menu(interaction)
+        await interaction.response.defer(thinking=True, **({"ephemeral": True} if private else {}))
         locale = interaction.locale
         try:
             record = await service.get_public_impeachment(interaction.guild_id, interaction.user.id, impeachment_id)
         except GovernmentError as error:
             if error.reason != GovernmentErrorReason.IMPEACHMENT_NOT_FOUND:
                 raise
-            await send_lines(interaction, message(locale, "election.error.impeachment_not_found"), ephemeral=False)
+            await send_lines(interaction, message(locale, "election.error.impeachment_not_found"), ephemeral=private)
             return
-        await send_lines(interaction, *_impeachment_details(locale, record), ephemeral=False)
+        await send_lines(interaction, *_impeachment_details(locale, record), ephemeral=private)
 
     @commission.command(name="open_impeachment", description=command_description("election.commission.open_impeachment"))
     async def open_impeachment(interaction: discord.Interaction) -> None:
@@ -475,9 +622,14 @@ def _add_impeachment_commands(
                 interaction.guild_id, interaction.user.id, idempotency_key=str(interaction.id),
             )
             locale = interaction.locale
+            view = Actions(interaction)
+            view.button("ui.voters", partial(impeachment_voters.callback, impeachment_id=record.id))
+            view.form("ui.protocol", record_impeachment.callback, record.id, Field("ui.source", 500),
+                      Field("ui.participants", 10, number=True), Field("ui.votes_for", 10, number=True),
+                      Field("ui.public_reason"))
             await send_private_lines(
                 interaction, *_impeachment_details(locale, record),
-                message(locale, "impeachment.public_record_hint", id=str(record.id)),
+                message(locale, "impeachment.public_record_hint", id=str(record.id)), view=view,
             )
 
     @commission.command(
@@ -494,6 +646,7 @@ def _add_impeachment_commands(
             snapshot = await service.list_impeachment_voters(interaction.guild_id, interaction.user.id, impeachment_id)
             await _send_voter_page(
                 interaction, snapshot, page=page, record_id=impeachment_id, title_key="impeachment.voters.title",
+                navigate=partial(impeachment_voters.callback, impeachment_id=impeachment_id),
             )
 
     @commission.command(

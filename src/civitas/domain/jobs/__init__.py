@@ -54,6 +54,7 @@ class JobClaim:
 class JobDetail:
     task: JobTask
     claim: JobClaim | None
+    available: bool = False
 
 
 @dataclass(frozen=True, slots=True)

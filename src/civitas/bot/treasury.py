@@ -3,6 +3,7 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from functools import partial
 
 import discord
 from discord import app_commands
@@ -10,11 +11,12 @@ from discord import app_commands
 from civitas.app.citizens import CitizenshipAccessError
 from civitas.app.treasury import CONTRACT_PAGE_SIZE, TreasuryError, TreasuryService
 from civitas.domain.ledger import LedgerError, LedgerErrorReason
-from civitas.domain.treasury import ContractBudget, StateContract
+from civitas.domain.treasury import ContractBudget, ContractStatus, StateContract
 
 from .confirmation import OperationConfirmation
+from .controls import Actions, Field
 from .localization import command_description, message
-from .responses import send_private_lines
+from .responses import send_private_lines, via_menu
 
 _TREASURY_ERRORS = (CitizenshipAccessError, TreasuryError, LedgerError)
 
@@ -187,21 +189,35 @@ def add_treasury_commands(
                     await send_private_lines(interaction, message(locale, "contracts.list.choose_id_or_page"))
                     return
                 contract = await treasury_service.get_contract(guild_id, user_id, contract_id)
-                await send_private_lines(interaction, *_contract_details(locale, contract, currency_symbol))
+                view = Actions(interaction)
+                recipient = contract.recipient_discord_user_id == user_id
+                if contract.status == ContractStatus.RESERVED and recipient:
+                    view.form("ui.submit", submit.callback, contract.id, Field("ui.proof", 500, paragraph=True))
+                if contract.status == ContractStatus.PROPOSED and not recipient:
+                    view.form("ui.reserve", reserve.callback, contract.id, Field("ui.reason"))
+                if contract.status == ContractStatus.SUBMITTED and not recipient:
+                    view.form("ui.pay", accept.callback, contract.id, Field("ui.reason"))
+                view.button("ui.contracts", list_contracts.callback)
+                await send_private_lines(interaction, *_contract_details(locale, contract, currency_symbol), view=view)
                 return
             page_number = 1 if page is None else page
             records = await treasury_service.list_contracts(guild_id, user_id, page=page_number)
+            view = Actions(interaction)
+            view.select("ui.contract", (
+                (c.id, f"#{c.id} · {c.amount} {currency_symbol} · {c.title}") for c in records
+            ), list_contracts.callback)
+            view.pages(list_contracts.callback, page_number, len(records) == CONTRACT_PAGE_SIZE)
             if not records:
                 empty_key = "contracts.list.empty" if page_number == 1 else "contracts.list.page_empty"
-                await send_private_lines(interaction, message(locale, empty_key, page=str(page_number)))
+                await send_private_lines(interaction, message(locale, empty_key, page=str(page_number)), view=view)
                 return
             lines = [
                 message(locale, "contracts.list.title", page=str(page_number)),
                 *(_contract_row(locale, contract, currency_symbol) for contract in records),
             ]
-            if len(records) == CONTRACT_PAGE_SIZE:
+            if len(records) == CONTRACT_PAGE_SIZE and not via_menu(interaction):
                 lines.append(message(locale, "contracts.list.next", page=str(page_number + 1)))
-            await send_private_lines(interaction, *lines)
+            await send_private_lines(interaction, *lines, view=view)
 
     async def confirm_contract_action(
         interaction: discord.Interaction, contract_id: int, reason: str, *, action: str

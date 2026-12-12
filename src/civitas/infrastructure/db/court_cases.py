@@ -10,15 +10,17 @@ from sqlalchemy.orm import aliased
 from sqlalchemy.sql.elements import ColumnElement
 
 from civitas.app.court_cases import (
-    AdministrativeDecision, AdministrativeOutcome, CaseKind, CourtCase, CourtCaseError, CourtCaseErrorReason,
+    AdministrativeDecision, AdministrativeOutcome, AppealStatus, CaseKind, CourtCase, CourtCaseError, CourtCaseErrorReason,
     CourtFineStatus, MeritsDecision, MeritsOutcome,
 )
 from civitas.app.law import ActKind
+from civitas.domain.citizens import CitizenStatus
 from civitas.domain.court_sanctions import CourtSentence, SanctionTerm
 from civitas.domain.ledger import LedgerError, LedgerErrorReason, TransactionKind
 
+from .admission_models import AdmittedUserRow
 from .court import PostgresCourtRepository
-from .court_appeal_models import CourtAppealConfirmationRow
+from .court_appeal_models import CourtAppealConfirmationRow, CourtAppealRow
 from .court_case_models import CourtActDecisionRow, CourtCaseRecusalRow, CourtCaseRow, CourtCaseSubstituteRow, CourtHearingRow
 from .law import PostgresLawRepository, appeal_overturned
 from .law_models import LawRevisionRow
@@ -31,6 +33,22 @@ from .prosecutor import PostgresProsecutorRepository
 def _case_query(*criteria: ColumnElement[bool]):
     filer = aliased(CitizenRow)
     respondent = aliased(CitizenRow)
+    substitute = aliased(CitizenRow)
+    unavailable = (
+        select(CourtCaseSubstituteRow.id)
+        .join(substitute, substitute.id == CourtCaseSubstituteRow.candidate_id)
+        .outerjoin(AdmittedUserRow, (
+            (AdmittedUserRow.discord_guild_id == GuildRow.discord_guild_id)
+            & (AdmittedUserRow.discord_user_id == substitute.discord_user_id)
+        ))
+        .where(
+            CourtCaseSubstituteRow.guild_id == CourtCaseRow.guild_id,
+            CourtCaseSubstituteRow.case_id == CourtCaseRow.id,
+            CourtCaseSubstituteRow.second_signed_at.is_not(None),
+            (substitute.status != CitizenStatus.VERIFIED.value) | AdmittedUserRow.discord_user_id.is_(None),
+        )
+        .correlate(CourtCaseRow, GuildRow).exists()
+    )
     latest_hearing = (
         select(CourtHearingRow.hearing_at, CourtHearingRow.judge_citizen_id)
         .where(CourtHearingRow.guild_id == CourtCaseRow.guild_id, CourtHearingRow.case_id == CourtCaseRow.id)
@@ -43,7 +61,7 @@ def _case_query(*criteria: ColumnElement[bool]):
         select(
             CourtCaseRow, filer.discord_user_id, respondent.discord_user_id,
             latest_hearing.c.hearing_at, latest_hearing.c.judge_citizen_id, LawRevisionRow.act_kind,
-            CourtActDecisionRow.outcome,
+            CourtActDecisionRow.outcome, CourtAppealRow.case_id, CourtAppealConfirmationRow.outcome, unavailable,
         )
         .select_from(CourtCaseRow)
         .join(GuildRow, GuildRow.id == CourtCaseRow.guild_id)
@@ -61,6 +79,11 @@ def _case_query(*criteria: ColumnElement[bool]):
             CourtActDecisionRow,
             (CourtActDecisionRow.guild_id == CourtCaseRow.guild_id) & (CourtActDecisionRow.case_id == CourtCaseRow.id),
         )
+        .outerjoin(CourtAppealRow, CourtAppealRow.case_id == CourtCaseRow.id)
+        .outerjoin(CourtAppealConfirmationRow, (
+            (CourtAppealConfirmationRow.case_id == CourtCaseRow.id)
+            & (CourtAppealConfirmationRow.outcome != "EXTENDED")
+        ))
         .where(*criteria)
     )
 
@@ -73,6 +96,9 @@ def _to_case(
     judge_citizen_id: int | None,
     act_kind: str | None,
     administrative_outcome: str | None,
+    appealed_id: int | None,
+    appeal_outcome: str | None,
+    unavailable: bool,
 ) -> CourtCase:
     return CourtCase(
         id=row.id,
@@ -90,6 +116,8 @@ def _to_case(
         filed_at=row.filed_at.astimezone(UTC),
         hearing_at=hearing_at.astimezone(UTC) if hearing_at is not None else None,
         scheduled_by_citizen_id=judge_citizen_id,
+        paused=administrative_outcome is None and unavailable,
+        appeal_status=AppealStatus(appeal_outcome or "PENDING") if appealed_id is not None else None,
         act_kind=ActKind(act_kind) if act_kind is not None else None,
         administrative_outcome=(
             AdministrativeOutcome(administrative_outcome)
@@ -263,6 +291,17 @@ class PostgresCourtCaseRepository(PostgresCourtRepository, PostgresLawRepository
             )
         ).one()
         return await self._require_case(case.guild_id, case_id)
+
+    async def ruling_judge(self, discord_guild_id: int, case_id: int) -> int | None:
+        decision = CourtActDecisionRow
+        uid = await self._session.scalar(
+            select(CitizenRow.discord_user_id).select_from(decision)
+            .join(GuildRow, GuildRow.id == decision.guild_id)
+            .join(CitizenRow, (CitizenRow.guild_id == decision.guild_id) &
+                  (CitizenRow.id == decision.judge_citizen_id))
+            .where(GuildRow.discord_guild_id == Decimal(discord_guild_id), decision.case_id == case_id)
+        )
+        return int(uid) if uid is not None else None
 
     async def get_case(self, discord_guild_id: int, case_id: int) -> CourtCase | None:
         result = (await self._session.execute(_case_query(

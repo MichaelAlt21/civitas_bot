@@ -2,11 +2,13 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from functools import partial
 
 import discord
 from discord import app_commands
 
 from civitas.app.citizens import AccessDeniedReason, CitizenshipAccessError
+from civitas.app.court_cases import CASE_STATEMENT_MAX_LENGTH
 from civitas.app.law import (
     LAW_CODE_MAX_LENGTH,
     LAW_MAX_PAGE,
@@ -19,9 +21,11 @@ from civitas.app.law import (
     LawRevision,
     LawService,
 )
+from civitas.app.prosecutor import ProsecutorService
 
+from .controls import Actions, Field, Form
 from .localization import command_description, message
-from .responses import send_private_lines
+from .responses import send_private_lines, via_menu
 
 
 _REGISTRY_ERRORS = {
@@ -75,17 +79,59 @@ def _revision_header(locale: discord.Locale, revision: LawRevision, *, registry:
     return lines
 
 
-async def _send_revision(interaction: discord.Interaction, revision: LawRevision, *, registry: str) -> None:
+async def _send_revision(interaction: discord.Interaction, revision: LawRevision, *, registry: str, view: Actions) -> None:
     # Keep each part under Discord's length limit even if every character is escaped or non-BMP.
     text_parts = (_escape(revision.text[start:start + 900]) for start in range(0, len(revision.text), 900))
-    await send_private_lines(interaction, *_revision_header(interaction.locale, revision, registry=registry), *text_parts)
+    await send_private_lines(interaction, *_revision_header(interaction.locale, revision, registry=registry), *text_parts, view=view)
 
 
 def add_law_commands(
     tree: app_commands.CommandTree, *, guild_scope: discord.Object, service: LawService, act_kind: ActKind = ActKind.LAW,
+    prosecutor: ProsecutorService | None = None,
 ) -> None:
     registry = act_kind.value.lower()
     group = app_commands.Group(name=registry, description=command_description(registry))
+
+    async def choose_accused(click, *, command, revision_id):
+        view = Actions(click)
+        users = discord.ui.UserSelect(placeholder=message(click.locale, "ui.defendant"))
+
+        async def selected(pick):
+            respondent = users.values[0]
+            if not isinstance(respondent, discord.Member) or respondent.bot:
+                await pick.response.send_message(message(pick.locale, "court.case.error.invalid_parties"), ephemeral=True)
+                return
+
+            async def charge(submission, occurred, statement):
+                await command.callback(submission, respondent, revision_id, occurred, statement)
+
+            await pick.response.send_modal(Form(pick, f"{message(pick.locale, 'ui.charge')} #{revision_id}", (
+                Field("ui.occurred", 50, placeholder="2026-12-01T19:00:00+03:00"),
+                Field("ui.facts", CASE_STATEMENT_MAX_LENGTH, paragraph=True),
+            ), charge))
+
+        users.callback = selected
+        view.add_item(users)
+        await click.response.send_message(message(click.locale, "ui.defendant"), view=view, ephemeral=True)
+
+    async def actions(interaction, record):
+        view = Actions(interaction)
+        court = tree.get_command("court", guild=guild_scope)
+        cases = court.get_command("case") if isinstance(court, app_commands.Group) else None
+        if isinstance(cases, app_commands.Group) and record.confirmed_at is not None:
+            command = "challenge" if act_kind == ActKind.LAW else "challenge_decree"
+            view.form(f"ui.{command}", cases.get_command(command).callback, record.id,
+                      Field("ui.standing", CASE_STATEMENT_MAX_LENGTH, paragraph=True))
+            if act_kind == ActKind.LAW and prosecutor:
+                current = await prosecutor.current(interaction.guild_id)
+                if current and current.subject_user_id == interaction.user.id:
+                    view.button("ui.charge", partial(choose_accused, command=cases.get_command("charge"),
+                                                     revision_id=record.id))
+        if record.confirmed_at is None:
+            view.confirm("menu.sign_act", message(interaction.locale, "menu.sign_prompt", id=str(record.id)),
+                         partial(confirm.callback, revision_id=record.id))
+        view.button(f"ui.{registry}", list_effective.callback)
+        return view
 
     @group.command(name="register", description=command_description(f"{registry}.register"))
     @app_commands.describe(
@@ -123,7 +169,8 @@ def add_law_commands(
     ) -> None:
         async with _law_response(interaction, registry=registry):
             _require_guild(interaction, guild_scope)
-            await _send_revision(interaction, await service.show(interaction.guild_id, code, at=at), registry=registry)
+            record = await service.show(interaction.guild_id, code, at=at)
+            await _send_revision(interaction, record, registry=registry, view=await actions(interaction, record))
 
     @group.command(name="revision", description=command_description(f"{registry}.revision"))
     @app_commands.describe(revision_id=command_description(f"{registry}.revision_id"))
@@ -131,7 +178,7 @@ def add_law_commands(
         async with _law_response(interaction, registry=registry):
             _require_guild(interaction, guild_scope)
             record = await service.revision(interaction.guild_id, interaction.user.id, revision_id)
-            await _send_revision(interaction, record, registry=registry)
+            await _send_revision(interaction, record, registry=registry, view=await actions(interaction, record))
 
     @group.command(name="list", description=command_description(f"{registry}.list"))
     @app_commands.describe(page=command_description("law.page"))
@@ -140,13 +187,18 @@ def add_law_commands(
             _require_guild(interaction, guild_scope)
             revisions = await service.list_effective(interaction.guild_id, page=page)
             locale = interaction.locale
+            view = Actions(interaction)
+            view.select("ui.revision", (
+                (r.id, f"#{r.id} · {r.code} · {r.title}") for r in revisions
+            ), revision.callback)
+            view.pages(list_effective.callback, page, len(revisions) == LAW_PAGE_SIZE and page < LAW_MAX_PAGE)
             if not revisions:
-                await send_private_lines(interaction, message(locale, f"{registry}.list.empty", page=str(page)))
+                await send_private_lines(interaction, message(locale, f"{registry}.list.empty", page=str(page)), view=view)
                 return
             lines = [message(locale, f"{registry}.list.title", page=str(page))]
             lines.extend(_revision_row(locale, record) for record in revisions)
-            if len(revisions) == LAW_PAGE_SIZE and page < LAW_MAX_PAGE:
+            if len(revisions) == LAW_PAGE_SIZE and page < LAW_MAX_PAGE and not via_menu(interaction):
                 lines.append(message(locale, f"{registry}.list.next", page=str(page + 1)))
-            await send_private_lines(interaction, *lines)
+            await send_private_lines(interaction, *lines, view=view)
 
     tree.add_command(group, guild=guild_scope)

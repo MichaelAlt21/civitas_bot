@@ -2,7 +2,7 @@
 
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal
 
 from sqlalchemy import Select, and_, func, or_, select, text, update
@@ -32,6 +32,11 @@ _REPORT_TOTALS = text("""
             AND posting.guild_id = entry.guild_id
         WHERE account.guild_id = (SELECT id FROM selected_guild)
             AND account.kind IN ('TREASURY', 'ESCROW', 'ISSUER') AND posting.created_at < :as_of
+    ), daily AS (
+        SELECT floor(extract(epoch FROM (created_at - CAST(:starts_at AS timestamptz))) / 86400)::integer AS day_no,
+            sum(delta) AS change
+        FROM tracked_entries WHERE account_kind = 'TREASURY' AND created_at >= :starts_at
+        GROUP BY 1
     ), cash AS (
         SELECT
             coalesce(sum(delta) FILTER (WHERE account_kind = 'TREASURY' AND created_at < :starts_at), 0)
@@ -107,6 +112,11 @@ _REPORT_TOTALS = text("""
             AND (article.code = 'npc_work' OR (article.code = 'state_contracts' AND approval.activated_at < :as_of))
     )
     SELECT cash.*, activity.*, contract_totals.cash_reserved,
+        ARRAY(
+            SELECT cash.opening_balance + sum(coalesce(daily.change, 0)) OVER (ORDER BY days.day_no)
+            FROM generate_series(0, CAST(:day_count AS integer) - 1) AS days(day_no)
+            LEFT JOIN daily USING (day_no) ORDER BY days.day_no
+        ) AS daily_balances,
         (SELECT overall_cap FROM report_period) AS budget_limit,
         coalesce((SELECT jsonb_agg(to_jsonb(article_data) ORDER BY code) FROM article_data), '[]') AS budget_articles
     FROM cash CROSS JOIN activity CROSS JOIN contract_totals
@@ -144,9 +154,11 @@ class PostgresReportRepository(PostgresTreasuryRepository):
         row = (await self._session.execute(_REPORT_TOTALS, {
             "discord_guild_id": Decimal(guild_id), "week_start": window.week_start,
             "starts_at": window.starts_at, "as_of": as_of,
+            "day_count": -((window.starts_at - as_of) // timedelta(days=1)),
         })).mappings().one()
         return TreasuryReport(
             window=window, as_of=as_of,
+            daily_balances=tuple(map(int, row["daily_balances"])),
             opening_balance=int(row["opening_balance"]), closing_balance=int(row["closing_balance"]),
             company_fees=int(row["company_fees"]), sales_tax=int(row["sales_tax"]),
             asset_sales=int(row["asset_sales"]), treasury_issuance=int(row["treasury_issuance"]),

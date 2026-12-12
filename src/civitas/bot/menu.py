@@ -1,0 +1,353 @@
+"""Single, private entry point to the guild's enabled services."""
+
+import asyncio
+import logging
+from functools import partial
+
+import discord
+from discord import app_commands
+
+from civitas.app.agenda import Agenda, AgendaService
+
+from .agenda import PAGE_SIZE, PANELS, ROUTES, describe, diagnostics, label
+from .city_art import atlas
+from .controls import Actions, confirm_action
+from .graphics import artwork, cards_enabled
+from .guide import staff_scope
+from .localization import language_for_locale, message
+from .menu_forms import CommandForm, description
+from .office_art import PALETTE, office_card
+
+_DISTRICTS = {
+    "profile": "art.citizen", "wallet balance": "art.bank", "jobs list": "art.jobs",
+    "market list": "art.trade", "election results": "art.vote", "court case list": "art.court",
+}
+
+# Each section has at most one action picker, plus shortcuts for frequent tasks.
+SECTIONS = {
+    "home": ("menu.home", "🏛️", tuple(_DISTRICTS)),
+    "citizen": ("menu.hub", "🪪", ("profile", "citizen register", "help")),
+    "wallet": ("guide.wallet", "💳", ("wallet balance", "wallet transfer", "wallet history")),
+    "jobs": ("guide.jobs", "💼", ("jobs list", "work list", "work mine")),
+    "market": ("guide.market", "🏢", ("company info", "market list", "market order", "assets catalog", "assets mine")),
+    "government": ("guide.government", "🏛️", ("government offices", "election results", "treasury report", "contracts list")),
+    "case": ("menu.case", "⚖️", ("court case list", "court case civil", "court case decision")),
+    "justice": ("menu.justice", "📜", ("court current", "prosecutor current", "court appeal show")),
+    "laws": ("menu.laws", "📚", ("law list", "decree list")),
+    "commission": ("menu.commission", "🗳️", ("election commission active", "election results")),
+    "staff": ("menu.staff", "⚙️", ("jobs staff review", "admin admission list", "admin setup status")),
+}
+_SHORT = {
+    "profile": "ui.profile", "citizen register": "start.register_button", "help": "guide.title",
+    "wallet balance": "ui.balance", "wallet history": "ui.history", "wallet transfer": "menu.transfer",
+    "jobs list": "ui.jobs", "work list": "ui.work", "work mine": "ui.work_mine", "company info": "menu.company",
+    "market list": "ui.offers", "market order": "ui.orders", "assets catalog": "ui.catalog", "assets mine": "ui.owned",
+    "government offices": "menu.offices", "election results": "ui.results", "treasury report": "menu.report",
+    "contracts list": "ui.contracts", "court case list": "ui.cases", "court case civil": "ui.civil",
+    "court case decision": "ui.decision", "court current": "menu.judge", "prosecutor current": "menu.prosecutor",
+    "court appeal show": "ui.appeal", "law list": "ui.law", "decree list": "ui.decree",
+    "jobs staff review": "ui.queue", "election commission active": "ui.active",
+    "admin admission list": "menu.admission", "admin setup status": "menu.setup",
+    "decree register": "desk.publish_decree", "court nominate": "desk.nominate_judge",
+    "prosecutor nominate": "desk.nominate_prosecutor", "law register": "desk.publish_law",
+    "law revision": "desk.check_law", "decree revision": "desk.check_decree",
+    "court case schedule": "desk.schedule", "court case charge": "desk.charge",
+    "jobs staff publish": "ui.publish",
+}
+_GROUPS = {
+    "start": "citizen", "help": "citizen", "profile": "citizen", "citizen": "citizen", "wallet": "wallet",
+    "jobs": "jobs", "work": "jobs", "market": "market", "company": "market", "assets": "market",
+    "government": "government", "election": "government", "contracts": "government", "treasury": "government",
+    "court": "justice", "prosecutor": "justice", "law": "laws", "decree": "laws",
+}
+_CONFIRM = {"citizen register", "election commission open_impeachment"}
+_LOG = logging.getLogger(__name__)
+
+
+def _section(name, interaction, staff):
+    root = name.split()[0]
+    if prefix := staff_scope(name):
+        if prefix in {"admin admission", "admin setup"}:
+            allowed = interaction.permissions.administrator
+        else:
+            allowed = interaction.user.id in staff.get(prefix, ())
+        if allowed:
+            return "commission" if prefix == "election commission" else "staff"
+        return None
+    if name.startswith("court case "):
+        return "case"
+    return _GROUPS.get(root)
+
+
+def _options(locale, commands):
+    return [
+        discord.SelectOption(label=description(locale, command)[:100], value=name)
+        for name, command in commands.items()
+    ]
+
+
+class MainMenu(Actions):
+    def __init__(self, interaction, tree, scope, staff, service: AgendaService | None = None):
+        super().__init__(interaction)
+        self.tree, self.scope, self.service = tree, scope, service
+        self.staff = staff
+        self.section = "home"
+        self.page = 0
+        self.unavailable = False
+        self._navigation = asyncio.Lock()
+        self.display_name = discord.utils.escape_markdown(interaction.user.display_name)
+        self.avatar = interaction.user.display_avatar.url
+        self._populate(interaction, Agenda())
+
+    def _populate(self, interaction, agenda):
+        self.agenda = agenda
+        self.mandates = {term.office: term for term in agenda.mandates if term.office in PALETTE}
+        self.sections = dict(SECTIONS)
+        self.commands = {}
+        self.groups = {}
+        for command in self.tree.walk_commands(guild=self.scope):
+            if not isinstance(command, app_commands.Command):
+                continue
+            name = command.qualified_name
+            section = _section(name, interaction, self.staff)
+            if self.service and section == "commission" and "commission" not in agenda.offices:
+                continue
+            if self.service and name.startswith("jobs staff ") and "reviewer" not in agenda.offices:
+                continue
+            if section:
+                self.commands[name] = command
+                self.groups.setdefault(section, {})[name] = command
+        for role in agenda.offices:
+            if role not in PANELS:
+                continue
+            icon, names = PANELS[role]
+            commands = {name: self.commands[name] for name in names if name in self.commands}
+            if commands:
+                self.groups[role] = commands
+                self.sections[role] = (f"desk.{role}", icon, tuple(name for name in commands if name in _SHORT)[:3])
+        self.notices = tuple(n for n in agenda.items if ROUTES[n.kind][0] in self.commands)
+        if agenda.registered:
+            self.sections["inbox"] = ("desk.inbox", "🔔", ())
+        if agenda.diagnostics:
+            self.sections["diagnostics"] = ("desk.diagnostics", "🛠️", ())
+        self.sections = {key: value for key, value in self.sections.items()
+                         if key in self.groups or key in ("home", "inbox", "diagnostics")}
+        self.home_labels = {
+            i: message(self.locale, key) for i, (name, key) in enumerate(_DISTRICTS.items())
+            if name in self.commands
+        }
+
+    async def reload(self, interaction, section, page=0):
+        self.unavailable = False
+        if self.service:
+            try:
+                data = await asyncio.wait_for(self.service.load(interaction.guild_id, interaction.user.id), timeout=5)
+            except Exception as error:
+                _LOG.warning("Personal menu unavailable (%s)", type(error).__name__)
+                data = Agenda()
+                self.unavailable = True
+            self._populate(interaction, data)
+        self.section = section if section in self.sections else "home"
+        self.page = max(0, min(page, (len(self.notices) - 1) // PAGE_SIZE))
+
+    async def _navigate(self, click, *, section, page=0):
+        if not await self.interaction_check(click):
+            return
+        await click.response.defer()
+        # Keep the rendered attachment, menu controls and active section together.
+        async with self._navigation:
+            await self.reload(click, section, page)
+            await self.update_message(click)
+
+    async def update_message(self, interaction):
+        payload = await self.presentation(interaction, self.render())
+        file = payload.pop("file", None)
+        await interaction.edit_original_response(view=self, attachments=[file] if file else [],
+                                                 allowed_mentions=discord.AllowedMentions.none(), **payload)
+
+    def _inbox(self, embed):
+        start = self.page * PAGE_SIZE
+        items = self.notices[start:start + PAGE_SIZE]
+        embed.description = describe(self.locale, items)
+        pages = max(1, (len(self.notices) + PAGE_SIZE - 1) // PAGE_SIZE)
+        embed.title += f"  ·  {self.page + 1}/{pages}"
+        if not items:
+            return
+        picker = discord.ui.Select(row=2, placeholder=message(self.locale, "desk.open"), options=[
+            discord.SelectOption(label=label(self.locale, item), value=f"{item.kind}/{item.reference}")
+            for item in items
+        ])
+        by_key = {f"{item.kind}/{item.reference}": item for item in items}
+        page = self.page
+
+        async def open_item(click):
+            item = by_key.get(picker.values[0])
+            if not item or not await self.interaction_check(click):
+                return
+            name, argument = ROUTES[item.kind]
+            if name not in self.commands or not _section(name, click, self.staff):
+                await click.response.send_message(message(click.locale, "menu.expired"), ephemeral=True)
+                return
+            click.extras["agenda_page"] = page
+            await self.commands[name].callback(click, **{argument: item.reference})
+
+        picker.callback = open_item
+        self.add_item(picker)
+        if page:
+            self.button("guide.previous", partial(self._navigate, section="inbox", page=page - 1))
+        if page + 1 < pages:
+            self.button("guide.next", partial(self._navigate, section="inbox", page=page + 1))
+
+    async def _launch(self, interaction, *, name, shortcut=False):
+        origin, page = self.section, self.page
+        command = self.commands.get(name)
+        if not command or not _section(name, interaction, self.staff):
+            await interaction.response.send_message(message(interaction.locale, "menu.expired"), ephemeral=True)
+            return
+
+        async def run(click, **values):
+            if not _section(name, click, self.staff) or not await self.interaction_check(click):
+                await click.response.send_message(message(click.locale, "menu.expired"), ephemeral=True)
+                return
+            if origin != "home" and self.service:
+                click.extras["menu_section"] = origin
+                if origin == "inbox":
+                    click.extras["agenda_page"] = page
+            if origin == "arbiter" and name == "market order" and shortcut:
+                values["disputes_only"] = True
+            await command.callback(click, **values)
+
+        if name in _CONFIRM:
+            prompt = f"**{message(interaction.locale, 'menu.review')}**\n{description(interaction.locale, command)}"
+            await confirm_action(interaction, prompt, run)
+        elif command.parameters and not (shortcut and all(not p.required for p in command.parameters)):
+            await interaction.response.send_modal(CommandForm(interaction, command, run))
+        else:
+            await run(interaction)
+
+    async def presentation(self, interaction, embed):
+        enabled = cards_enabled(interaction)
+        draw = partial(atlas, tuple(self.home_labels.items())) if self.section == "home" else None
+        term = self.mandates.get(self.section)
+        if term:
+            draw = partial(office_card, language_for_locale(self.locale), term)
+        files = await artwork(interaction, embed, draw) if enabled else {}
+        if files and self.section == "home":
+            embed.description += "\n\n" + message(self.locale, "menu.map_hint")
+            files["file"].description = " · ".join(
+                f"{i + 1:02d} {title}" for i, title in self.home_labels.items()
+            )
+        if term and not files:
+            embed.description += "\n" + message(
+                self.locale, "office.progress", start=discord.utils.format_dt(term.starts_at, "d"),
+                percent=term.elapsed_percent,
+            )
+        if not enabled:
+            return {"embed": None, "content": f"**{embed.title}**\n{embed.description}\n{embed.footer.text}"}
+        return {"content": None, "embed": embed, **files}
+
+    def render(self):
+        self.clear_items()
+        loc = self.locale
+        key, icon, shortcuts = self.sections[self.section]
+        title = message(loc, "menu.title" if self.section == "home" else key)
+        embed = discord.Embed(title=f"{icon}  {title}", colour=0xD9B66F,
+                              description=message(loc, "menu.intro" if self.section == "home" else "menu.hint"))
+        embed.set_author(name=f"CIVITAS   /   {self.display_name}", icon_url=self.avatar)
+        embed.set_footer(text=message(loc, "menu.footer"))
+        if term := self.mandates.get(self.section):
+            embed.colour = discord.Colour.from_str(PALETTE[self.section][-1])
+            embed.description = message(
+                loc, "office.until", date=discord.utils.format_dt(term.ends_at, "f"),
+                relative=discord.utils.format_dt(term.ends_at, "R"),
+            )
+        sections = discord.ui.Select(row=0, placeholder=message(loc, "guide.choose"), options=[
+            discord.SelectOption(label=message(loc, label), value=name, emoji=emoji, default=self.section == name)
+            for name, (label, emoji, _) in self.sections.items()
+        ])
+
+        async def switch(click):
+            selected = sections.values[0]
+            if selected in self.sections:
+                await self._navigate(click, section=selected)
+
+        sections.callback = switch
+        self.add_item(sections)
+        if self.section != "home":
+            self.button("ui.home", partial(self._navigate, section="home"))
+        if self.service:
+            self.button("ui.refresh", partial(self._navigate, section=self.section, page=self.page))
+        if self.section == "inbox":
+            self._inbox(embed)
+            if "wallet receipts" in self.commands:
+                self.button("desk.receipts", partial(self._launch, name="wallet receipts"))
+            return embed
+        if self.section == "diagnostics":
+            embed.description = diagnostics(loc, self.agenda.diagnostics)
+            for name, key in (("admin audit", "desk.audit"), ("admin maintenance", "desk.maintenance")):
+                if name in self.commands:
+                    self.button(key, partial(self._launch, name=name, shortcut=True))
+            return embed
+        if self.agenda.registered:
+            count = len(self.notices)
+            self.button("desk.inbox", partial(self._navigate, section="inbox"), style=discord.ButtonStyle.primary)
+            if self.section == "home":
+                embed.description = f"**{message(loc, 'desk.inbox')}  ·  {count}**\n{describe(loc, self.notices[:3])}"
+                for office, closes in self.agenda.voting:
+                    text = message(loc, f"desk.vote.{office.value.lower()}", date=discord.utils.format_dt(closes, "f"))
+                    embed.description += f"\n\n🗳️  {text}"
+                roles = [message(loc, self.sections[r][0]) for r in self.agenda.offices if r in self.sections]
+                if roles:
+                    embed.description += f"\n\n**{message(loc, 'desk.roles')}**\n" + "  ·  ".join(roles)
+        elif self.unavailable:
+            embed.description += "\n\n" + message(loc, "desk.error")
+        if self.section == "home":
+            actions = {name: self.commands[name] for name in
+                       ("citizen register", "profile", "wallet transfer", "work mine", "government offices",
+                        "treasury report", "law list", "help") if name in self.commands}
+            if not self.agenda.registered:
+                self.button("start.register_button", partial(self._launch, name="citizen register"),
+                            style=discord.ButtonStyle.success)
+            else:
+                actions.pop("citizen register", None)
+            self.button("guide.title", partial(self._launch, name="help"))
+        else:
+            actions = self.groups[self.section]
+
+        picker = discord.ui.Select(row=2, placeholder=message(loc, "menu.action"), options=_options(loc, actions))
+
+        async def choose(click):
+            if picker.values[0] in actions:
+                await self._launch(click, name=picker.values[0])
+
+        picker.callback = choose
+        self.add_item(picker)
+        for i, name in enumerate(shortcuts):
+            if name not in self.commands:
+                continue
+            label = message(loc, _SHORT[name])
+            if self.section == "arbiter" and name == "market order":
+                label = message(loc, "ui.dispute_queue")
+            if self.section == "home":
+                label = f"{i + 1:02d}  {self.home_labels[i]}"
+            button = discord.ui.Button(label=label, row=3 + i // 3,
+                                       style=discord.ButtonStyle.primary)
+            button.callback = partial(self._launch, name=name, shortcut=True)
+            self.add_item(button)
+        return embed
+
+
+async def show_menu(interaction, tree, scope, staff, service=None, *, section="home", page=0):
+    if interaction.guild_id != scope.id:
+        await interaction.response.send_message(message(interaction.locale, "access.wrong_guild"), ephemeral=True)
+        return
+    view = MainMenu(interaction, tree, scope, staff, service)
+    if service:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await view.reload(interaction, section, page)
+        await view.update_message(interaction)
+        return
+    payload = await view.presentation(interaction, view.render())
+    await interaction.response.send_message(
+        view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(), **payload,
+    )
