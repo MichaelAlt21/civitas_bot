@@ -17,6 +17,7 @@ from .guide import staff_scope
 from .localization import language_for_locale, message
 from .menu_forms import CommandForm, description
 from .office_art import PALETTE, office_card
+from .waterfront import stages
 
 _DISTRICTS = {
     "profile": "art.citizen", "wallet balance": "art.bank", "jobs list": "art.jobs",
@@ -26,9 +27,10 @@ _DISTRICTS = {
 # Each section has at most one action picker, plus shortcuts for frequent tasks.
 SECTIONS = {
     "home": ("menu.home", "🏛️", tuple(_DISTRICTS)),
+    "city": ("city.title", "🌆", ("city projects", "city paper")),
     "citizen": ("menu.hub", "🪪", ("profile", "citizen register", "help")),
     "wallet": ("guide.wallet", "💳", ("wallet balance", "wallet transfer", "wallet history")),
-    "jobs": ("guide.jobs", "💼", ("jobs list", "work list", "work mine")),
+    "jobs": ("guide.jobs", "💼", ("jobs list", "jobs careers", "work list", "work mine")),
     "market": ("guide.market", "🏢", ("company info", "market list", "market order", "assets catalog", "assets mine")),
     "government": ("guide.government", "🏛️", ("government offices", "election results", "treasury report", "contracts list")),
     "case": ("menu.case", "⚖️", ("court case list", "court case civil", "court case decision")),
@@ -38,9 +40,10 @@ SECTIONS = {
     "staff": ("menu.staff", "⚙️", ("jobs staff review", "admin admission list", "admin setup status")),
 }
 _SHORT = {
+    "city projects": "ui.projects", "city paper": "ui.paper",
     "profile": "ui.profile", "citizen register": "start.register_button", "help": "guide.title",
     "wallet balance": "ui.balance", "wallet history": "ui.history", "wallet transfer": "menu.transfer",
-    "jobs list": "ui.jobs", "work list": "ui.work", "work mine": "ui.work_mine", "company info": "menu.company",
+    "jobs careers": "ui.careers", "jobs list": "ui.jobs", "work list": "ui.work", "work mine": "ui.work_mine", "company info": "menu.company",
     "market list": "ui.offers", "market order": "ui.orders", "assets catalog": "ui.catalog", "assets mine": "ui.owned",
     "government offices": "menu.offices", "election results": "ui.results", "treasury report": "menu.report",
     "contracts list": "ui.contracts", "court case list": "ui.cases", "court case civil": "ui.civil",
@@ -55,6 +58,7 @@ _SHORT = {
     "jobs staff publish": "ui.publish",
 }
 _GROUPS = {
+    "city": "city",
     "start": "citizen", "help": "citizen", "profile": "citizen", "citizen": "citizen", "wallet": "wallet",
     "jobs": "jobs", "work": "jobs", "market": "market", "company": "market", "assets": "market",
     "government": "government", "election": "government", "contracts": "government", "treasury": "government",
@@ -228,6 +232,8 @@ class MainMenu(Actions):
     async def presentation(self, interaction, embed):
         enabled = cards_enabled(interaction)
         draw = partial(atlas, tuple(self.home_labels.items())) if self.section == "home" else None
+        if draw and self.agenda.sites:
+            draw = partial(draw, stages(self.agenda.sites), language_for_locale(self.locale))
         term = self.mandates.get(self.section)
         if term:
             draw = partial(office_card, language_for_locale(self.locale), term)
@@ -237,6 +243,13 @@ class MainMenu(Actions):
             files["file"].description = " · ".join(
                 f"{i + 1:02d} {title}" for i, title in self.home_labels.items()
             )
+        if self.section == "home" and self.agenda.sites:
+            status = " · ".join(message(self.locale, "city."+s.project.value) + " — " +
+                                message(self.locale, "city."+s.status.value.lower()) for s in self.agenda.sites)
+            if files:
+                files["file"].description += " · " + status
+            else:
+                embed.description += "\n\n" + status
         if term and not files:
             embed.description += "\n" + message(
                 self.locale, "office.progress", start=discord.utils.format_dt(term.starts_at, "d"),
@@ -310,6 +323,9 @@ class MainMenu(Actions):
                             style=discord.ButtonStyle.success)
             else:
                 actions.pop("citizen register", None)
+                for name in ("city projects", "city paper"):
+                    if name in self.commands:
+                        self.button(_SHORT[name], partial(self._launch, name=name))
             self.button("guide.title", partial(self._launch, name="help"))
         else:
             actions = self.groups[self.section]

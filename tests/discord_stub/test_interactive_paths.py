@@ -43,7 +43,7 @@ USER = jobs.WORKER_ID
 
 def click(user=USER, locale=discord.Locale.russian):
     return SimpleNamespace(
-        id=12345, guild_id=GUILD.id, user=SimpleNamespace(id=user), locale=locale,
+        id=12345, guild_id=GUILD.id, user=SimpleNamespace(id=user), locale=locale, created_at=jobs.NOW,
         type=discord.InteractionType.component,
         response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock(), send_modal=AsyncMock()),
         followup=SimpleNamespace(send=AsyncMock()), edit_original_response=AsyncMock(),
@@ -181,7 +181,9 @@ async def test_arbiter_overdue_card_at_deadline(tree, job, label, method, status
     request = click(work.ARBITER)
     await tree.get_command("work", guild=GUILD).get_command("list").callback(request, job.id)
     panel = view(request)
-    assert len(panel.children) == 3  # one action, details and my jobs
+    assert [item.label for item in panel.children] == [
+        label, "Карточка задания", "Мои задания компаний", "Задания компаний",
+    ]
     modal = await form(panel, label, work.ARBITER)
     operation.assert_not_awaited()
     view(await submit(modal, "Deadline", user=work.ARBITER))
@@ -244,7 +246,8 @@ async def test_public_election_dropdown_reloads_result_privately_for_reader(tree
     assert not reply.kwargs["ephemeral"]
     detail = await pick(reply.kwargs["view"], elections.OPEN.id, 111)
     assert detail.followup.send.await_args.kwargs["ephemeral"]
-    assert 'view' not in detail.followup.send.await_args.kwargs
+    assert {item.label for item in view(detail).children} == {"Состав власти", "Итоги выборов"}
+    assert not await view(detail).interaction_check(click(112))
     service.get_public_result.assert_awaited_once_with(GUILD.id, 111, elections.OPEN.id)
     service.get_election.assert_not_awaited()
 

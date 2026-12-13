@@ -16,6 +16,8 @@ from civitas.app.court import CourtService
 from civitas.app.court_appeals import CourtAppealService
 from civitas.app.court_cases import CourtCaseService
 from civitas.app.government import ElectionRules, GovernmentService
+from civitas.app.careers import CareerService
+from civitas.app.city import CityService
 from civitas.app.jobs import JobService, JobsRules
 from civitas.app.law import ActKind, LawService
 from civitas.app.maintenance import MaintenanceService
@@ -34,6 +36,8 @@ from civitas.bot.assets import add_asset_commands
 from civitas.bot.court import add_court_commands, run_custody_role_sync
 from civitas.bot.appeals import add_appeal_commands, run_court_fines
 from civitas.bot.government import add_government_commands, run_office_role_sync
+from civitas.bot.careers import add_careers, run_payroll
+from civitas.bot.city import add_city_commands
 from civitas.bot.jobs import add_job_commands
 from civitas.bot.law import add_law_commands
 from civitas.bot.market import add_market_commands
@@ -47,6 +51,8 @@ from civitas.bot.treasury import add_treasury_commands
 from civitas.config import ConfigurationError, Settings, load_settings
 from civitas.domain.jobs import BudgetCaps
 from civitas.domain.ledger import LedgerError, LedgerErrorReason
+from civitas.infrastructure.db.careers import CareerUnitOfWork
+from civitas.infrastructure.db.city import CityUnitOfWork
 from civitas.infrastructure.db import create_db_engine
 from civitas.infrastructure.db.admin_audit import PostgresAdminAuditUnitOfWork
 from civitas.infrastructure.db.admission import PostgresAdmissionUnitOfWork
@@ -156,22 +162,29 @@ async def run_bot(settings: Settings) -> None:
         if wallet is not None:
             receipts = ReceiptService(unit_of_work, guild_id=settings.guild_id, authorize=service.authorize)
             add_receipt_commands(bot.tree, guild_scope=bot.guild_scope, service=receipts, currency_symbol=currency_symbol)
+        careers = None
         job_settings = settings.jobs
         if job_settings is not None:
+            job_rules = JobsRules(
+                overall_weekly_limit=job_settings.budget_weekly_limit,
+                npc_weekly_limit=job_settings.npc_weekly_limit,
+                personal_weekly_limit=job_settings.personal_weekly_limit,
+                reward_min=job_settings.reward_min,
+                reward_max=job_settings.reward_max,
+                budget_timezone=job_settings.budget_timezone,
+                claim_cooldown_minutes=job_settings.cooldown_minutes,
+            )
+            careers = CareerService(
+                CareerUnitOfWork(engine), guild_id=settings.guild_id, operators=settings.technical_operator_ids,
+                rules=job_rules, contract_cap=settings.treasury.contract_weekly_limit if settings.treasury else 0,
+            )
+            await careers.initialize()
             jobs = JobService(
                 unit_of_work,
                 guild_id=settings.guild_id,
                 authorize=service.authorize,
                 staff_user_ids=job_settings.reviewer_ids,
-                rules=JobsRules(
-                    overall_weekly_limit=job_settings.budget_weekly_limit,
-                    npc_weekly_limit=job_settings.npc_weekly_limit,
-                    personal_weekly_limit=job_settings.personal_weekly_limit,
-                    reward_min=job_settings.reward_min,
-                    reward_max=job_settings.reward_max,
-                    budget_timezone=job_settings.budget_timezone,
-                    claim_cooldown_minutes=job_settings.cooldown_minutes,
-                ),
+                rules=job_rules,
             )
             add_job_commands(
                 bot.tree,
@@ -179,6 +192,7 @@ async def run_bot(settings: Settings) -> None:
                 job_service=jobs,
                 currency_symbol=currency_symbol,
             )
+            add_careers(bot.tree.get_command("jobs", guild=bot.guild_scope), careers, currency_symbol)
         market_settings = settings.market
         if market_settings is not None and funding is not None:
             market = MarketService(
@@ -224,6 +238,7 @@ async def run_bot(settings: Settings) -> None:
             add_asset_commands(
                 bot.tree, guild_scope=bot.guild_scope, asset_service=assets, currency_symbol=currency_symbol,
             )
+        treasury = None
         treasury_settings = settings.treasury
         if treasury_settings is not None:
             treasury = TreasuryService(
@@ -246,6 +261,11 @@ async def run_bot(settings: Settings) -> None:
             add_treasury_commands(
                 bot.tree, guild_scope=bot.guild_scope, treasury_service=treasury, currency_symbol=currency_symbol,
             )
+        city = CityService(
+            CityUnitOfWork(engine), guild_id=settings.guild_id, operators=settings.technical_operator_ids,
+            elected=bool(treasury_settings and treasury_settings.elected_authority),
+        )
+        add_city_commands(bot.tree, guild_scope=bot.guild_scope, service=city, treasury=treasury, symbol=currency_symbol)
         reports = ReportService(
             unit_of_work, guild_id=settings.guild_id, timezone=settings.report_timezone,
             get_publication_channel_id=report_channel_id,
@@ -302,6 +322,7 @@ async def run_bot(settings: Settings) -> None:
             run_role_sync(bot, unit_of_work, guild_id=settings.guild_id, get_role_id=citizen_role_id),
             run_membership_sync(bot, unit_of_work, service, guild_id=settings.guild_id, enabled=settings.track_membership),
             run_receipt_publisher(bot, receipts),
+            run_payroll(bot, careers),
             run_court_fines(bot, court_appeals),
             run_custody_role_sync(bot, court_cases, guild_id=settings.guild_id, get_role_id=custody_role_id),
             run_report_publisher(

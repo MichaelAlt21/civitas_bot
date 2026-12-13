@@ -294,18 +294,44 @@ def add_government_commands(
 
         officials = [(label, portrait(uid)) for label, uid in offices_by_id]
         senators = [(i, portrait(seats.get(i))) for i in sorted(set(range(1, senate_seats + 1)) | seats.keys())]
-        if not rows:
-            await send_lines(interaction, message(locale, "government.offices.empty"), ephemeral=private)
+        panel = Actions(interaction, public=not private)
+        panel.button("poll.ballots", ballots)
+        panel.button("ui.results", results.callback)
+        if not rows and not can_attach(interaction):
+            await send_lines(interaction, message(locale, "government.offices.empty"), ephemeral=private, view=panel)
             return
         await send_lines(
             interaction, message(locale, "government.offices.title"), *rows, ephemeral=private,
-            draw=partial(graphics.government, locale, officials, senators),
+            view=panel, draw=partial(graphics.government, locale, officials, senators),
         )
+
+    def links(click):
+        view = Actions(click)
+        view.button("menu.offices", offices.callback)
+        view.button("ui.results", results.callback)
+        return view
+
+    async def ballots(click):
+        async with _commission_response(click):
+            polls = await government_service.ballots(click.guild_id, click.user.id)
+            locale = click.locale
+            if not polls:
+                await send_private_lines(click, message(locale, "poll.empty"), view=links(click))
+            for poll in polls:
+                office = message(locale, f"government.office.{poll.office.value.lower()}")
+                people = await portraits(click, poll.candidate_discord_user_ids) if can_attach(click) else {}
+                await send_private_lines(
+                    click, f"**{office} · № {poll.id}**", message(locale, "poll.external"),
+                    message(locale, "poll.info", seats=str(poll.seats), quorum=str(poll.quorum)),
+                    message(locale, "poll.until", date=discord.utils.format_dt(poll.closes_at, "f")),
+                    " · ".join(f"<@{uid}>" for uid in poll.candidate_discord_user_ids),
+                    view=links(click), draw=partial(graphics.ballot, locale, poll, people),
+                )
 
     async def private_result(click, election_id):
         async with _commission_response(click):
             record = await government_service.get_public_result(click.guild_id, click.user.id, election_id)
-            view = Actions(click)
+            view = links(click)
             if government_service.is_commissioner(click.user.id):
                 view.button("ui.inspect", partial(inspect_election.callback, election_id=record.id))
             await send_private_lines(click, *_election_details(click.locale, record), view=view,
@@ -316,6 +342,9 @@ def add_government_commands(
         view = Actions(interaction, public=broadcast)
         view.select("ui.election", ((r.id, _election_row(interaction.locale, r)) for r in records),
                     private_result if public else inspect_election.callback)
+        if public:
+            view.button("poll.ballots", ballots, style=discord.ButtonStyle.primary)
+            view.button("menu.offices", offices.callback)
         return view
 
     @election.command(name="results", description=command_description("election.results"))
@@ -345,7 +374,8 @@ def add_government_commands(
 
         records = await government_service.list_results(interaction.guild_id, interaction.user.id)
         if not records:
-            await send_lines(interaction, message(locale, "election.results.empty"), ephemeral=private)
+            await send_lines(interaction, message(locale, "election.results.empty"), ephemeral=private,
+                             view=election_menu(interaction, records, public=True))
             return
         await send_lines(
             interaction, message(locale, "election.results.title"),

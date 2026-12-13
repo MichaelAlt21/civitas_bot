@@ -15,6 +15,7 @@ from civitas.domain.ledger import LedgerError, LedgerErrorReason
 
 from .controls import Actions, Field, Form
 from .graphics import cards_enabled
+from .job_art import Listing, board, claim_update, job_card
 from .localization import command_description, message
 from .responses import send_private_lines as _reply
 
@@ -79,17 +80,19 @@ def _category_choices() -> list[app_commands.Choice[str]]:
 
 async def _reply_page(
     interaction: discord.Interaction, *rows: str, section: str, page: int, count: int, command: str, view: Actions,
+    draw=None,
 ) -> None:
     locale = interaction.locale
     if not count:
         key = f"jobs.{section}.empty" if page == 1 else "jobs.page.empty"
-        await _reply(interaction, message(locale, key, page=str(page)), view=view)
+        await _reply(interaction, message(locale, key, page=str(page)), view=view, draw=draw)
         return
     title = message(locale, f"jobs.{section}.title")
     lines = [message(locale, "jobs.page.title", title=title, page=str(page)), *rows]
     if count == JOBS_PAGE_SIZE and command and not cards_enabled(interaction):
         lines.append(message(locale, "jobs.page.next", command=command, page=str(page + 1)))
-    await _reply(interaction, *lines, view=view, title=message(locale, "art.work_board"), color=0x53BBA2)
+    await _reply(interaction, *lines, view=view, title=message(locale, "art.work_board"), color=0x53BBA2,
+                 draw=draw, image_hint=message(locale, "jobs.list.details") if draw else None)
 
 
 def add_job_commands(
@@ -104,16 +107,20 @@ def add_job_commands(
     jobs.add_command(staff)
     tree.add_command(jobs, guild=guild_scope)
 
-    def task_menu(interaction, tasks, page, *, personal=False):
+    def task_menu(interaction, rows, page, *, personal=False):
         view = Actions(interaction)
-        view.select("ui.job", (
-            (t.id, f"#{t.id} · {t.reward} {currency_symbol} · {t.title}") for t in tasks
-        ), list_jobs.callback)
-        view.pages(my_tasks if personal else list_jobs.callback, page, len(tasks) == JOBS_PAGE_SIZE)
+        view.select("ui.job", ((r.number, f"#{r.number} · {r.title}") for r in rows), list_jobs.callback,
+                    descriptions={r.number: r.description(interaction.locale, currency_symbol) for r in rows})
+        view.pages(my_tasks if personal else list_jobs.callback, page, len(rows) == JOBS_PAGE_SIZE)
         if personal:
             view.button("ui.jobs", list_jobs.callback)
         else:
             view.button("ui.mine", my_tasks)
+        work = tree.get_command("work", guild=guild_scope)
+        if isinstance(work, app_commands.Group) and (other := work.get_command("list")):
+            view.button("ui.work", other.callback)
+        if careers := jobs.get_command("careers"):
+            view.button("ui.careers", careers.callback, style=discord.ButtonStyle.primary)
         return view
 
     async def my_tasks(interaction: discord.Interaction, page: int = 1) -> None:
@@ -125,16 +132,18 @@ def add_job_commands(
                 + discord.utils.escape_markdown(" ".join(task.title.split()))
                 for task, status in items
             ]
+            listings = tuple(Listing.npc(t, status).at(interaction.created_at) for t, status in items)
             await _reply_page(
                 interaction, *rows, section="mine", page=page, count=len(items), command="",
-                view=task_menu(interaction, [task for task, _ in items], page, personal=True),
+                view=task_menu(interaction, listings, page, personal=True),
+                draw=partial(board, locale, listings, currency_symbol, "ui.mine", page),
             )
 
-    def task_actions(interaction, task_id, record=None, *, available=False):
+    def task_actions(interaction, task_id, record=None, *, available=False, expired=False):
         view = Actions(interaction)
         if available:
             view.button("ui.claim", partial(claim.callback, task_id=task_id), style=discord.ButtonStyle.success)
-        elif record and record.discord_user_id == interaction.user.id and record.status == JobClaimStatus.CLAIMED:
+        elif record and record.discord_user_id == interaction.user.id and record.status == JobClaimStatus.CLAIMED and not expired:
             view.form("ui.submit", submit.callback, task_id, Field("ui.proof", 500, paragraph=True))
         view.button("ui.refresh" if available else "ui.details", partial(list_jobs.callback, task_id=task_id))
         view.button("ui.mine", my_tasks)
@@ -152,11 +161,13 @@ def add_job_commands(
             if task_id is None:
                 page_number = 1 if page is None else page
                 tasks = await job_service.list_tasks(interaction.guild_id, interaction.user.id, page=page_number)
+                listings = tuple(Listing.npc(t) for t in tasks)
                 await _reply_page(
                     interaction, *(_summary(locale, task, currency_symbol, card=cards_enabled(interaction)) for task in tasks),
                     message(locale, "jobs.list.details"),
                     section="list", page=page_number, count=len(tasks), command="/jobs list",
-                    view=task_menu(interaction, tasks, page_number),
+                    view=task_menu(interaction, listings, page_number),
+                    draw=partial(board, locale, listings, currency_symbol, "ui.jobs", page_number),
                 )
                 return
             if page is not None:
@@ -170,26 +181,26 @@ def add_job_commands(
                 _summary(locale, detail.task, currency_symbol, card=cards_enabled(interaction)),
                 discord.utils.escape_markdown(detail.task.requirements),
             ]
-            if detail.claim is not None and detail.claim.discord_user_id == interaction.user.id:
-                parts.append(_status(locale, detail.claim))
-                if detail.claim.review_reason:
+            own = detail.claim if detail.claim and detail.claim.discord_user_id == interaction.user.id else None
+            row = Listing.npc(detail.task, own.status if own else None, available=detail.available)
+            if own:
+                row = row.at(interaction.created_at)
+            expired = row.state == "expired"
+            if own:
+                parts.append(_status(locale, own))
+                if expired:
+                    parts.append(message(locale, "jobs.error.task_expired"))
+                if own.review_reason:
                     parts.append(message(
                         locale,
                         "jobs.task.reason",
-                        reason=discord.utils.escape_markdown(detail.claim.review_reason),
+                        reason=discord.utils.escape_markdown(own.review_reason),
                     ))
             elif not detail.available:
                 parts.append(message(locale, "ui.unavailable"))
-            if detail.claim and detail.claim.discord_user_id == interaction.user.id and cards_enabled(interaction):
-                complete = detail.claim.status in (JobClaimStatus.PAID, JobClaimStatus.REJECTED)
-                stages = ("claimed", "submitted", "rejected" if detail.claim.status == JobClaimStatus.REJECTED else "paid")
-                progress = 3 if complete else 2 if detail.claim.status == JobClaimStatus.SUBMITTED else 1
-                parts.append("  →  ".join(
-                    ("🔴 " if stage == "rejected" else "🟢 " if i < progress else "⚪ ")
-                    + message(locale, f"art.{stage}") for i, stage in enumerate(stages)
-                ))
             await _reply(interaction, *parts, title=message(locale, "ui.jobs"), color=0x53BBA2,
-                         view=task_actions(interaction, task_id, detail.claim, available=detail.available))
+                         draw=partial(job_card, locale, row, currency_symbol),
+                         view=task_actions(interaction, task_id, own, available=detail.available, expired=expired))
 
     @jobs.command(name="claim", description=command_description("jobs.claim"))
     @app_commands.describe(task_id=command_description("jobs.task_id"))
@@ -200,7 +211,8 @@ def add_job_commands(
             parts = [_status(locale, record)]
             if record.status == JobClaimStatus.CLAIMED:
                 parts.append(message(locale, "jobs.claim.instructions", id=str(record.task_id)))
-            await _reply(interaction, *parts, view=task_actions(interaction, task_id, record))
+            await _reply(interaction, *parts, view=task_actions(interaction, task_id, record),
+                         draw=partial(claim_update, locale, record.task_id, record.status))
 
     @jobs.command(name="submit", description=command_description("jobs.submit"))
     @app_commands.describe(
@@ -214,7 +226,8 @@ def add_job_commands(
     ) -> None:
         async with _job_response(interaction):
             record = await job_service.submit(interaction.guild_id, interaction.user.id, task_id, proof)
-            await _reply(interaction, _status(interaction.locale, record), view=task_actions(interaction, task_id, record))
+            await _reply(interaction, _status(interaction.locale, record), view=task_actions(interaction, task_id, record),
+                         draw=partial(claim_update, interaction.locale, record.task_id, record.status))
 
     async def choose_category(click):
         view = Actions(click)
@@ -271,7 +284,8 @@ def add_job_commands(
             view = Actions(interaction)
             view.button("ui.details", partial(list_jobs.callback, task_id=task.id))
             view.button("ui.publish", choose_category)
-            await _reply(interaction, message(interaction.locale, "jobs.task.published", id=str(task.id)), view=view)
+            await _reply(interaction, message(interaction.locale, "jobs.task.published", id=str(task.id)), view=view,
+                         draw=partial(job_card, interaction.locale, Listing.npc(task), currency_symbol))
 
     @staff.command(name="review", description=command_description("jobs.staff.review"))
     @app_commands.describe(task_id=command_description("jobs.review_task_id"), page=command_description("jobs.page"))
@@ -317,7 +331,7 @@ def add_job_commands(
                 discord.utils.escape_markdown(detail.task.requirements),
                 _status(locale, claim),
                 message(locale, "jobs.review.claimant", claimant=f"<@{claim.discord_user_id}>"),
-                proof, view=view,
+                proof, view=view, draw=partial(job_card, locale, Listing.npc(detail.task, claim.status), currency_symbol),
             )
 
     @staff.command(name="approve", description=command_description("jobs.staff.approve"))
@@ -336,7 +350,8 @@ def add_job_commands(
             )
             view = Actions(interaction)
             view.button("ui.queue", review.callback)
-            await _reply(interaction, _status(interaction.locale, record), view=view)
+            await _reply(interaction, _status(interaction.locale, record), view=view,
+                         draw=partial(claim_update, interaction.locale, record.task_id, record.status))
 
     @staff.command(name="reject", description=command_description("jobs.staff.reject"))
     @app_commands.describe(
@@ -354,4 +369,5 @@ def add_job_commands(
             )
             view = Actions(interaction)
             view.button("ui.queue", review.callback)
-            await _reply(interaction, _status(interaction.locale, record), view=view)
+            await _reply(interaction, _status(interaction.locale, record), view=view,
+                         draw=partial(claim_update, interaction.locale, record.task_id, record.status))

@@ -33,6 +33,16 @@ _VOTING = {ElectionStatus.OPEN, ElectionStatus.EXTENDED}
 _BASIS_POINTS = 10_000
 
 
+@dataclass(frozen=True, slots=True)
+class Ballot:
+    id: int
+    office: OfficeKind
+    seats: int
+    quorum: int
+    closes_at: datetime
+    candidate_discord_user_ids: tuple[int, ...]
+
+
 class GovernmentErrorReason(StrEnum):
     CITIZEN_NOT_VERIFIED = "citizen_not_verified"
     COMMISSIONER_REQUIRED = "commissioner_required"
@@ -728,6 +738,21 @@ class GovernmentService:
 
     def is_commissioner(self, user_id: int) -> bool:
         return user_id in self._commissioners
+
+    async def ballots(self, guild_id: int | None, user_id: int) -> tuple[Ballot, ...]:
+        """Only the candidate slate, for members of the saved electorate."""
+        self._public_access(guild_id, user_id)
+        async with self._unit_of_work() as repo:
+            actor = await self._verified(repo, user_id)
+            now = self._clock()
+            return tuple(
+                Ballot(e.id, e.office, e.seats, e.quorum, (e.extended_until or e.closes_at).astimezone(UTC),
+                       e.candidate_discord_user_ids)
+                for e in await repo.list_unfinished_elections(actor.guild_id)
+                if actor.id in e.eligible_citizen_ids and not e.is_cancelled
+                and e.status in _VOTING
+                and e.opens_at <= now < (e.extended_until or e.closes_at)
+            )
 
     async def list_unfinished_elections(self, guild_id: int | None, user_id: int) -> tuple[Election, ...]:
         await self._commissioner(guild_id, user_id)

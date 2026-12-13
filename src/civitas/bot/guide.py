@@ -9,6 +9,7 @@ from .localization import message
 
 _SECTIONS = {
     "citizen": {"menu", "start", "citizen", "profile", "help"},
+    "city": {"city"},
     "wallet": {"wallet"},
     "jobs": {"jobs", "work"},
     "market": {"market", "company", "assets"},
@@ -18,9 +19,10 @@ _SECTIONS = {
 _PAGE_SIZE = 8
 # Only direct, read-only entry points. Each still checks access on the current interaction.
 _SHORTCUTS = {
+    "city": {"city projects": "projects", "city paper": "paper"},
     "citizen": {"menu": "home", "profile": "profile"},
     "wallet": {"wallet balance": "balance", "wallet history": "history"},
-    "jobs": {"jobs list": "jobs", "work list": "work", "work mine": "work_mine"},
+    "jobs": {"jobs list": "jobs", "jobs careers": "careers", "work list": "work", "work mine": "work_mine"},
     "market": {"market list": "offers", "market order": "orders", "assets catalog": "catalog",
                "assets mine": "owned", "assets resale": "resale"},
     "government": {"election results": "results", "treasury budget": "budget", "contracts list": "contracts"},

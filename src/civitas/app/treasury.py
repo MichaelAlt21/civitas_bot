@@ -15,12 +15,13 @@ from civitas.domain.citizens import Citizen, CitizenStatus
 from civitas.domain.government import OfficeKind
 from civitas.domain.jobs import BudgetCaps, BudgetPeriod
 from civitas.domain.ledger import MAX_AMOUNT, MAX_IDEMPOTENCY_KEY_LENGTH, AccountKind, LedgerError, TransactionKind
-from civitas.domain.treasury import ContractBudget, ContractStatus, StateContract
+from civitas.domain.treasury import ContractBudget, ContractStatus, Project, StateContract
 
 CONTRACT_PAGE_SIZE = 10
 
 
 class TreasuryErrorReason(StrEnum):
+    PROJECT_UNAVAILABLE = "project_unavailable"
     CITIZEN_NOT_VERIFIED = "citizen_not_verified"
     INITIATOR_REQUIRED = "initiator_required"
     APPROVER_REQUIRED = "approver_required"
@@ -92,6 +93,7 @@ class TreasuryRepository(JobsRepository, MarketRepository, Protocol):
         proposal_reason: str,
         request_key: str,
         created_at: datetime,
+        project: Project | None = None,
     ) -> StateContract | None: ...
 
     async def update_contract(self, contract: StateContract) -> None: ...
@@ -210,9 +212,12 @@ class TreasuryService:
         deadline: datetime,
         reason: str,
         idempotency_key: str,
+        project: Project | None = None,
     ) -> StateContract:
         async with self._audit_denial(guild_id, user_id, "contract.propose"):
             await self._authorize(guild_id, user_id)
+            if project is not None and (not isinstance(project, Project) or not self._elected_authority):
+                raise TreasuryError(TreasuryErrorReason.PROJECT_UNAVAILABLE)
             if not self._elected_authority and user_id not in self._initiator_user_ids:
                 raise TreasuryError(TreasuryErrorReason.INITIATOR_REQUIRED)
             if (recipient_user_id is None) == (recipient_company_id is None):
@@ -235,6 +240,8 @@ class TreasuryService:
                 await self._require_mandate(repository, proposer, OfficeKind.PRESIDENT, self._clock())
                 prior = await repository.get_contract_by_key(proposer.guild_id, idempotency_key)
                 if prior is None:
+                    if project is not None and amount > self._rules.contracts_weekly_limit:
+                        raise TreasuryError(TreasuryErrorReason.CONTRACTS_LIMIT)
                     now = self._clock()
                     await repository.require_free(proposer.guild_id, proposer.id, at=now)
                     if deadline <= now:
@@ -253,11 +260,14 @@ class TreasuryService:
                         proposal_reason=reason,
                         request_key=idempotency_key,
                         created_at=now,
+                        project=project,
                     )
                     if contract is not None:
                         return contract
                     prior = await repository.get_contract_by_key(proposer.guild_id, idempotency_key)
-                if prior is None or (
+                if prior is None and project is not None:
+                    raise TreasuryError(TreasuryErrorReason.PROJECT_UNAVAILABLE)
+                if prior is None or prior.project != project or (
                     prior.proposer_citizen_id, prior.recipient_company_id,
                     prior.recipient_discord_user_id if prior.recipient_company_id is None else None,
                     prior.title, prior.terms, prior.amount, prior.deadline, prior.proposal_reason,
@@ -408,6 +418,8 @@ class TreasuryService:
             async with self._unit_of_work() as repository:
                 actor = await self._citizen(repository, user_id)
                 contract = await self._contract(repository, actor.guild_id, contract_id, lock=lock)
+                if approver and contract.project and not self._elected_authority:
+                    raise TreasuryError(TreasuryErrorReason.PROJECT_UNAVAILABLE)
                 citizens = await repository.get_citizens(
                     self._guild_id, (user_id, contract.recipient_discord_user_id), lock=lock
                 )

@@ -451,10 +451,17 @@ def _validate_accounts(
         _validate_market_accounts(kind, key, accounts, entries)
         return
 
-    if kind == TransactionKind.NPC_PAYOUT:
+    if kind == TransactionKind.CAREER_FEE:
+        if (len(accounts) == 2 and key.startswith("career_fee:")
+                and any(a.kind == AccountKind.PERSONAL and entries[a.id] < 0 for a in accounts)
+                and any(a.kind == AccountKind.TREASURY and entries[a.id] > 0 for a in accounts)):
+            return
+        raise LedgerError(LedgerErrorReason.INVALID_POSTING)
+
+    if kind in (TransactionKind.NPC_PAYOUT, TransactionKind.SALARY):
         if (
             len(accounts) == 2
-            and key.startswith("npc_payout:")
+            and key.startswith("salary:" if kind == TransactionKind.SALARY else "npc_payout:")
             and any(account.kind == AccountKind.TREASURY and entries[account.id] < 0
                     for account in accounts)
             and any(account.kind == AccountKind.PERSONAL and entries[account.id] > 0

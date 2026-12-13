@@ -9,7 +9,7 @@ from io import BytesIO
 import discord
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
-from civitas.domain.government import ElectionStatus
+from civitas.domain.government import ElectionStatus, OfficeKind
 
 from . import identity_art as identity
 from .localization import message
@@ -287,6 +287,38 @@ def candidate_rows(record):
     return rows
 
 
+def _civic_sheet(height, title, serial, presidency=False):
+    # The elected office and its public documents share the same building.
+    from .office_art import _backdrop
+    sheet = _Print(Image.new("RGB", (WIDTH, height), NAVY))
+    scene = _backdrop("president" if presidency else "senator").crop((515, 24, 1055, 386))
+    scene = scene.resize((340, 174), Image.Resampling.LANCZOS)
+    fade = Image.linear_gradient("L").rotate(90).point(lambda x: min(255, x*5)).resize(scene.size)
+    sheet.image.paste(scene, (723, 15), fade)
+    sheet.pen.rectangle((14, 14, WIDTH-15, height-15), outline=GOLD, width=2)
+    sheet.text(52, 61, "C I V I T A S     /     " + serial, 23, GOLD, style="bold", width=674, minimum=18)
+    sheet.text(48, 131, title, 51, WHITE, style="serif", width=664, minimum=33)
+    return sheet
+
+
+def ballot(locale, record, people):
+    title = message(locale, f"government.office.{record.office.value.lower()}")
+    ids = record.candidate_discord_user_ids
+    sheet = _civic_sheet(324 + 106*((len(ids)+1)//2), title,
+                         f"{message(locale, 'poll.candidates')}   № {record.id}", record.office == OfficeKind.PRESIDENT)
+    sheet.text(52, 226, message(locale, "poll.info", seats=str(record.seats), quorum=str(record.quorum)),
+               28, MINT, style="bold", width=545)
+    sheet.text(1028, 226, f"{record.closes_at:%d.%m.%Y  %H:%M} UTC", 25, ICE, anchor="rm", style="mono")
+    for i, uid in enumerate(ids):
+        x, y = 43 + i%2*507, 308 + i//2*106
+        sheet.pen.rounded_rectangle((x, y-46, x+485, y+46), 13, fill=PANEL, outline=RULE, width=2)
+        person = people.get(uid, Portrait(message(locale, "card.unknown")))
+        _photo(sheet, x+52, y, 31, person, MINT)
+        sheet.text(x+106, y, person.name, 30, style="bold", width=360, minimum=23)
+    sheet.text(53, sheet.image.height-40, message(locale, "poll.external"), 23, GOLD, style="bold", width=981)
+    return sheet.png()
+
+
 def election(locale, record, people):
     protocol = record.protocol
     rows = candidate_rows(record)
@@ -294,12 +326,17 @@ def election(locale, record, people):
     abstentions = count - sum(votes for _, votes, _ in rows)
     rows.append((None, abstentions, False))
     office = message(locale, f"government.office.{record.office.value.lower()}")
-    sheet = Sheet(268 + len(rows) * 80, office, f"{message(locale, 'art.votes')}   /   № {record.id}")
+    sheet = _civic_sheet(315 + len(rows)*80, office, f"{message(locale, 'ui.results')}   № {record.id}",
+                         record.office == OfficeKind.PRESIDENT)
     eligible = len(record.eligible_citizen_ids)
-    sheet.text(50, 194, f"{message(locale, 'art.turnout')}   {count} / {eligible}", 27, MINT, style="bold")
-    sheet.text(1030, 194, f"{message(locale, 'art.min_votes')}   {record.quorum}", 26, ICE, anchor="rm")
+    sheet.text(50, 220, f"{message(locale, 'art.turnout')}   {count} / {eligible}", 27, MINT, style="bold")
+    sheet.text(1030, 220, f"{message(locale, 'art.min_votes')}   {record.quorum}", 26, GOLD, anchor="rm")
+    sheet.bar(50, 249, 980, count, eligible, MINT if count >= record.quorum else CORAL)
+    if eligible:
+        mark = 50 + min(980, record.quorum*980//eligible)
+        sheet.pen.line((mark, 242, mark, 272), GOLD, width=4)
     for i, (uid, votes, elected) in enumerate(rows):
-        y = 264 + i * 80
+        y = 320 + i * 80
         accent = GOLD if elected else ICE
         if elected:
             sheet.pen.rounded_rectangle((40, y-36, 1040, y+36), 13, fill="#303441", outline="#897248", width=2)
@@ -314,7 +351,7 @@ def election(locale, record, people):
         if elected:
             sheet.text(128, y+19, message(locale, "card.winner").upper(), 16, GOLD, style="bold", width=280)
         sheet.bar(427, y-7, 391, votes, count, GOLD if elected else "#7896AE")
-        percent = f"{votes * 100 // count}%" if count else "—"
+        percent = f"{(votes * 100 + count // 2) // count}%" if count else "—"
         sheet.text(1017, y, f"{votes} · {percent}", 25, accent, anchor="rm", style="mono", width=186)
     return sheet.png()
 
@@ -322,28 +359,31 @@ def election(locale, record, people):
 def government(locale, officials, senators):
     """Three seats in the first season. Extra seats get their own curved benches."""
     banks = max(1, (len(senators)+2)//3)
-    sheet = Sheet(809 + (banks-1)*390, message(locale, "menu.offices"), "CIVITAS   /   GOV")
+    sheet = _civic_sheet(856 + (banks-1)*390, message(locale, "menu.offices"), message(locale, "art.seats"))
     d = sheet.pen
     vacant = message(locale, "art.vacant")
     for i, (label, person) in enumerate(officials):
         x = 48 + 335 * i
-        d.rounded_rectangle((x, 177, x+313, 271), 13, fill=PANEL, outline=RULE, width=2)
-        _photo(sheet, x+48, 224, 29, person or Portrait(vacant), GOLD if person else RULE, vacancy=not person)
-        sheet.text(x+94, 203, label, 21, GOLD, width=210)
-        sheet.text(x+94, 239, person.name if person else vacant, 23, style="bold", width=210)
-    sheet.text(50, 321, message(locale, "art.seats"), 33, MINT, style="serif")
+        d.rounded_rectangle((x, 200, x+313, 301), 13, fill=PANEL, outline=RULE, width=2)
+        _photo(sheet, x+48, 250, 32, person or Portrait(vacant), GOLD if person else RULE, vacancy=not person)
+        sheet.text(x+94, 230, label, 22, GOLD, width=210, minimum=18)
+        sheet.text(x+94, 269, person.name if person else vacant, 25, style="bold", width=210, minimum=20)
+    sheet.text(50, 348, message(locale, "art.seats"), 36, MINT, style="serif")
     occupied = sum(person is not None for _, person in senators)
-    sheet.text(1028, 321, f"{message(locale, 'card.seats')}   {occupied} / {len(senators)}",
-               22, ICE, anchor="rm", width=414)
-    d.line((50, 357, 1030, 357), RULE)
+    sheet.text(1028, 348, f"{message(locale, 'card.seats')}   {occupied} / {len(senators)}",
+               27, ICE, anchor="rm", width=414)
+    d.line((50, 385, 1030, 385), RULE)
     for bank in range(banks):
         seats = senators[bank*3:bank*3+3]
-        center = 741 + 390 * bank
+        center = 788 + 390 * bank
         # Concentric rows and radial aisles in an overhead projection.
         for rx, ry, width, color in ((480, 347, 3, RULE), (455, 328, 80, "#18374C"),
                                       (437, 313, 3, "#AF9365"), (397, 285, 46, "#23475B"),
                                       (352, 251, 3, RULE), (268, 185, 2, RULE), (225, 151, 2, RULE)):
             d.arc((540-rx, center-ry, 540+rx, center+ry), 182, 358, fill=color, width=width)
+        for deg in range(-85, 86, 5):
+            t = math.radians(deg)
+            d.line([(540+int(r*math.sin(t)), center-int(r*.72*math.cos(t))) for r in (440, 453)], GOLD, 2)
         for deg in (-32, 32):
             t = math.radians(deg)
             d.line([(540 + int(a*math.sin(t)), center - int(b*math.cos(t)))
@@ -353,6 +393,8 @@ def government(locale, officials, senators):
             x = 540 + round(359 * math.sin(math.radians(angle)))
             y = center - round(272 * math.cos(math.radians(angle)))
             color = GOLD if person else RULE
+            d.rounded_rectangle((x-93, y-84, x+93, y+93), 40, fill="#135455" if person else PANEL,
+                                outline=color, width=3)
             _photo(sheet, x, y, 58, person or Portrait(vacant), color, vacancy=not person)
             d.ellipse((x+34, y-64, x+77, y-21), fill=color, outline=NAVY, width=2)
             sheet.text(x+56, y-43, number, 22, NAVY if person else ICE, anchor="mm", style="bold")

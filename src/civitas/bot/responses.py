@@ -54,8 +54,20 @@ def navigation(interaction, view=None):
 
 async def send_private_lines(
     interaction: discord.Interaction, *parts: str, view: discord.ui.View | None = None,
-    title=None, draw=None, color=0xD9B66F,
+    title=None, draw=None, color=0xD9B66F, image_hint=None,
 ) -> None:
+    # Illustrated lists use the picker for accessible row details. If rendering
+    # fails, keep the complete paginated text instead of a dangling hint.
+    if image_hint and cards_enabled(interaction):
+        embed = discord.Embed(title=title, description=image_hint, colour=color)
+        files = await artwork(interaction, embed, draw)
+        if files:
+            await interaction.followup.send(
+                embed=embed, ephemeral=True, allowed_mentions=_NO_MENTIONS,
+                view=navigation(interaction, view), **files,
+            )
+            return
+        draw = None
     await send_lines(interaction, *parts, ephemeral=True, view=view, title=title, draw=draw, color=color)
 
 

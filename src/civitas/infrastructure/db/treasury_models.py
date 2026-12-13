@@ -3,7 +3,7 @@ from decimal import Decimal
 
 from sqlalchemy import (
     BigInteger, CheckConstraint, DateTime, ForeignKey, ForeignKeyConstraint, Identity,
-    Index, Numeric, String, Text, UniqueConstraint,
+    Index, Numeric, String, Text, UniqueConstraint, text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -96,11 +96,15 @@ class StateContractRow(Base):
         ),
         Index("ix_state_contracts_budget_status", "budget_period_id", "status"),
         Index("ix_state_contracts_recipient", "guild_id", "recipient_citizen_id"),
+        CheckConstraint("project IN ('park','theatre','observatory')", name="state_contracts_project_check"),
+        Index("uq_city_project", "guild_id", "project", unique=True,
+              postgresql_where=text("project IS NOT NULL AND status <> 'CANCELLED'")),
     )
 
     id: Mapped[int] = mapped_column(BigInteger, Identity(), primary_key=True)
     guild_id: Mapped[int] = mapped_column(BigInteger, ForeignKey("guilds.id"))
     title: Mapped[str] = mapped_column(Text)
+    project: Mapped[str | None] = mapped_column(String(20))
     terms: Mapped[str] = mapped_column(Text)
     amount: Mapped[int] = mapped_column(BigInteger)
     deadline: Mapped[datetime] = mapped_column(DateTime(timezone=True))

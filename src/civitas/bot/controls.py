@@ -86,14 +86,18 @@ class Actions(discord.ui.View):
         button.callback = action
         self.add_item(button)
 
-    def select(self, key: str, options: Iterable[tuple[int, str]], action: Action) -> None:
+    def select(self, key: str, options: Iterable[tuple[int, str]], action: Action, *,
+               descriptions: dict[int, str] | None = None) -> None:
         choices = {str(identifier): " ".join(label.split()) for identifier, label in options}
         if not choices:
             return
         menu = discord.ui.Select(
             placeholder=message(self.locale, key), row=0,
             options=[
-                discord.SelectOption(label=label if len(label) <= 50 else label[:49] + "…", value=value)
+                discord.SelectOption(
+                    label=label if len(label) <= 50 else label[:49] + "…", value=value,
+                    description=descriptions[int(value)][:100] if descriptions else None,
+                )
                 for value, label in choices.items()
             ],
         )

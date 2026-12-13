@@ -5,6 +5,12 @@ from datetime import datetime
 from enum import StrEnum
 
 
+class Project(StrEnum):
+    PARK = "park"
+    THEATRE = "theatre"
+    OBSERVATORY = "observatory"
+
+
 class ContractStatus(StrEnum):
     PROPOSED = "PROPOSED"
     RESERVED = "RESERVED"
@@ -39,6 +45,7 @@ class StateContract:
     closed_at: datetime | None = None
     close_reason: str | None = None
     payout_transaction_id: int | None = None
+    project: Project | None = None
 
 
 @dataclass(frozen=True, slots=True)

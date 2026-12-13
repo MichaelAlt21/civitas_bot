@@ -256,8 +256,8 @@ def _plaque(draw, x, y, number, title):
 
 
 @lru_cache(maxsize=8)
-def atlas(labels: tuple[tuple[int, str], ...]) -> bytes:
-    """Only localized shortcut names and their original positions go into the cache."""
+def atlas(labels: tuple[tuple[int, str], ...], state=(), locale="en") -> bytes:
+    """Cache only localized shortcuts and public construction stages."""
     ramp = Image.linear_gradient("L").resize((WIDTH*SCALE, HEIGHT*SCALE))
     p = Canvas(ImageOps.colorize(ramp, "#203658", "#FFCA83", mid="#D67767", midpoint=43, whitepoint=68))
     _sky(p)
@@ -277,10 +277,18 @@ def atlas(labels: tuple[tuple[int, str], ...]) -> bytes:
     draw = ImageDraw.Draw(image)
     for index, title in labels:
         _plaque(draw, 196 + index%3*344, 213 + index//3*275, index+1, title)
-    draw.rectangle((0, 0, WIDTH-1, HEIGHT-1), outline=INK, width=12)
-    draw.rectangle((12, 12, WIDTH-13, HEIGHT-13), outline=GOLD)
+    if state:
+        from .waterfront import waterfront
+        strip = Image.open(BytesIO(waterfront(locale, state)))
+        combined = Image.new("RGB", (WIDTH, 535 + strip.height + 12), INK)
+        combined.paste(image)
+        combined.paste(strip, (0, 535))
+        image, draw = combined, ImageDraw.Draw(combined)
+        draw.line((0, 534, WIDTH, 534), GOLD, 2)
+    draw.rectangle((0, 0, WIDTH-1, image.height-1), outline=INK, width=12)
+    draw.rectangle((12, 12, WIDTH-13, image.height-13), outline=GOLD)
     for x in (12, WIDTH-13):
-        for y in (12, HEIGHT-13):
+        for y in (12, image.height-13):
             draw.polygon(((x-6, y), (x, y-6), (x+6, y), (x, y+6)), fill=GOLD)
     output = BytesIO()
     image.save(output, format="PNG")

@@ -10,6 +10,7 @@ from civitas.domain.citizens import Citizen, CitizenStatus
 from civitas.domain.government import Election, ElectionStatus, OfficeKind, OfficeTerm
 
 from .admin_operators import AdminOperatorPolicy
+from .city import Site
 from .citizens import AccessDeniedReason, CitizenshipAccessError, is_discord_id
 from .court import CourtNomination
 from .prosecutor import ProsecutorMotion
@@ -55,9 +56,11 @@ class Agenda:
     diagnostics: Diagnostics | None = None
     voting: tuple[tuple[OfficeKind, datetime], ...] = ()
     mandates: tuple[Mandate, ...] = ()
+    sites: tuple[Site, ...] = ()
 
 
 class AgendaRepository(Protocol):
+    async def public_sites(self, guild_id: int) -> tuple[Site, ...]: ...
     async def is_allowed(self, guild_id: int, user_id: int) -> bool: ...
     async def get_profile(self, guild_id: int, user_id: int) -> Citizen | None: ...
     async def list_offices(self, guild_id: int, at: datetime) -> tuple[OfficeTerm, ...]: ...
@@ -139,4 +142,5 @@ class AgendaService:
                 items.extend(await repo.court_notices(actor, offices))
             items.extend(await repo.assignments(actor, now, offices))
             items.sort(key=lambda n: (n.at is None, n.at or now, n.kind, n.reference))
-            return Agenda(True, tuple(sorted(offices)), tuple(items), diagnostics, tuple(voting), tuple(mandates))
+            return Agenda(True, tuple(sorted(offices)), tuple(items), diagnostics, tuple(voting), tuple(mandates),
+                          await repo.public_sites(actor.guild_id))

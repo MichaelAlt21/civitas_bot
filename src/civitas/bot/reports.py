@@ -67,7 +67,7 @@ def _report_embed(
         if report.budget_articles:
             lines.append(label("budget_columns"))
         for article in report.budget_articles:
-            key = {"npc_work": "npc", "state_contracts": "contracts"}.get(article.code, "budget_other")
+            key = {"npc_work": "npc", "state_contracts": "contracts", "payroll": "payroll"}.get(article.code, "budget_other")
             lines.append(f"{label(key)} · {article.cap} / {article.spent} / {article.reserved} {currency_symbol}")
         embed.add_field(name=money_line("budget", report.budget_limit), value="\n".join(lines), inline=False)
     embed.add_field(name=label("activity"), inline=False, value="\n".join((

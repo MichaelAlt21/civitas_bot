@@ -12,7 +12,7 @@ from civitas.domain.government import OfficeKind
 from civitas.domain.jobs import BudgetCaps, BudgetPeriod
 from civitas.domain.ledger import MAX_AMOUNT, Account, AccountKind, PostResult, TransactionKind
 from civitas.domain.market import Company
-from civitas.domain.treasury import ContractBudget, ContractStatus, StateContract
+from civitas.domain.treasury import ContractBudget, ContractStatus, Project, StateContract
 
 DISCORD_GUILD = 101
 GUILD = 1
@@ -122,6 +122,25 @@ def proposal(*, company_id=None) -> dict:
         "reason": DRAFT.proposal_reason,
         "idempotency_key": DRAFT.request_key,
     }
+
+
+@pytest.mark.asyncio
+async def test_city_project_needs_elected_authority_and_fits_weekly_cap(repository, service_factory):
+    manual = service_factory()
+    data = dict(proposal(), project=Project.PARK)
+    with pytest.raises(TreasuryError, match=TreasuryErrorReason.PROJECT_UNAVAILABLE):
+        await manual.propose_contract(DISCORD_GUILD, PROPOSER.discord_user_id, **data)
+    elected = service_factory(elected=True)
+    repository.has_active_office.return_value = True
+    with pytest.raises(TreasuryError, match=TreasuryErrorReason.CONTRACTS_LIMIT):
+        await elected.propose_contract(DISCORD_GUILD, PROPOSER.discord_user_id, **dict(data, amount=251))
+    repository.create_contract.assert_not_awaited()
+    project = await elected.propose_contract(DISCORD_GUILD, PROPOSER.discord_user_id, **data)
+    assert project.project == Project.PARK
+    with pytest.raises(TreasuryError, match=TreasuryErrorReason.INVALID_REQUEST_KEY):
+        await elected.propose_contract(DISCORD_GUILD, PROPOSER.discord_user_id, **proposal())
+    with pytest.raises(TreasuryError, match=TreasuryErrorReason.PROJECT_UNAVAILABLE):
+        await manual.reserve_contract(DISCORD_GUILD, APPROVER.discord_user_id, project.id, reason="No mandate")
 
 
 @pytest.mark.asyncio

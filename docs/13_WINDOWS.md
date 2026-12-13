@@ -49,6 +49,7 @@ notepad.exe $settings
 | `CIVITAS_DISCORD_TOKEN` | Токен бота из раздела Bot в Discord Developer Portal. Храните только локально на машине запуска |
 | `CIVITAS_DISCORD_GUILD_ID` | ID игрового сервера |
 | `CIVITAS_NPC_REVIEWER_IDS` | ID проверяющего NPC-задания |
+| `CIVITAS_TECHNICAL_OPERATOR_IDS` | ID доверенных технических операторов через запятую. Им доступны управление вакансиями, аудит и режим обслуживания экономики |
 | `CIVITAS_MARKET_ARBITER_IDS` | ID независимого арбитра |
 | `CIVITAS_ASSET_ISSUER_IDS` | ID оператора госимущества |
 | `CIVITAS_ELECTION_COMMISSIONER_IDS` | ID минимум двух разных членов комиссии через запятую |

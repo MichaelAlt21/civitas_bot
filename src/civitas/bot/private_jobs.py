@@ -16,6 +16,7 @@ from civitas.domain.private_jobs import PrivateJob
 from .confirmation import OperationConfirmation
 from .controls import Actions, Field
 from .graphics import cards_enabled
+from .job_art import Listing, board, job_card
 from .localization import command_description, message
 from .responses import send_private_lines
 
@@ -75,11 +76,16 @@ def _job_details(locale: discord.Locale, job: PrivateJob, currency_symbol: str) 
 
 async def _send_jobs(
     interaction: discord.Interaction, jobs: tuple[PrivateJob, ...], *, view: str, page: int, currency_symbol: str,
-    controls: Actions,
+    controls: Actions, select_job: Callable[..., Awaitable[None]],
 ) -> None:
     locale = interaction.locale
+    rows = tuple(Listing.company(job).at(interaction.created_at) for job in jobs)
+    controls.select("ui.job", ((row.number, f"#{row.number} · {row.title}") for row in rows), select_job,
+                    descriptions={row.number: row.description(locale, currency_symbol) for row in rows})
+    draw = partial(board, locale, rows, currency_symbol,
+                   "ui.work_mine" if view == "mine" else "ui.work", page)
     if not jobs:
-        await send_private_lines(interaction, message(locale, f"work.{view}.empty"), view=controls)
+        await send_private_lines(interaction, message(locale, f"work.{view}.empty"), view=controls, draw=draw)
         return
     lines = [message(locale, f"work.{view}.title"), *(_job_row(locale, job, currency_symbol) for job in jobs)]
     if cards_enabled(interaction):
@@ -88,7 +94,8 @@ async def _send_jobs(
                  f"   ·   {discord.utils.format_dt(job.deadline, 'R')}\n" for job in jobs]
     elif len(jobs) == _PAGE_SIZE:
         lines.append(message(locale, f"work.{view}.next", page=str(page + 1)))
-    await send_private_lines(interaction, *lines, view=controls, title=message(locale, f'work.{view}.title'), color=0x53BBA2)
+    await send_private_lines(interaction, *lines, view=controls, title=message(locale, f'work.{view}.title'),
+                             color=0x53BBA2, draw=draw, image_hint=message(locale, "jobs.list.details"))
 
 
 def _decision_choice(value: str) -> app_commands.Choice[str]:
@@ -153,14 +160,14 @@ def add_private_job_commands(
 
     def browser(interaction, jobs, page, *, personal=False):
         view = Actions(interaction)
-        view.select("ui.job", (
-            (j.id, f"#{j.id} · {j.amount} {currency_symbol} · {j.title}") for j in jobs
-        ), list_jobs.callback)
         view.pages(mine.callback if personal else list_jobs.callback, page, len(jobs) == _PAGE_SIZE)
         if personal:
             view.button("ui.work", list_jobs.callback)
         else:
             view.button("ui.work_mine", mine.callback)
+        npc = tree.get_command("jobs", guild=guild_scope)
+        if isinstance(npc, app_commands.Group) and (other := npc.get_command("list")):
+            view.button("ui.jobs", other.callback)
         return view
 
     def actions(interaction, job: PrivateJob, viewer_id: int | None = None):
@@ -187,7 +194,17 @@ def add_private_job_commands(
             view.form("ui.refund", refund, job.id, Field("ui.reason"), style=discord.ButtonStyle.danger)
         view.button("ui.details", partial(list_jobs.callback, job_id=job.id))
         view.button("ui.work_mine", mine.callback)
+        view.button("ui.work", list_jobs.callback)
         return view
+
+    async def show_job(interaction, job, *, viewer=None, detail=False):
+        locale = interaction.locale
+        lines = (_job_details(locale, job, currency_symbol) if detail
+                 else [_job_row(locale, job, currency_symbol)])
+        await send_private_lines(
+            interaction, *lines, view=actions(interaction, job, viewer), title=message(locale, "ui.work"),
+            draw=partial(job_card, locale, Listing.company(job).at(interaction.created_at), currency_symbol),
+        )
 
     @work.command(name="list", description=command_description("work.list"))
     @app_commands.describe(job_id=command_description("work.id"), page=command_description("work.page"))
@@ -198,14 +215,12 @@ def add_private_job_commands(
         async with _work_response(interaction):
             if job_id is not None:
                 job, viewer = await private_jobs_service.job_access(interaction.guild_id, interaction.user.id, job_id)
-                await send_private_lines(
-                    interaction, *_job_details(interaction.locale, job, currency_symbol), view=actions(interaction, job, viewer),
-                )
+                await show_job(interaction, job, viewer=viewer, detail=True)
                 return
             jobs = await private_jobs_service.list_jobs(interaction.guild_id, interaction.user.id, page=page)
             await _send_jobs(
                 interaction, jobs, view="list", page=page, currency_symbol=currency_symbol,
-                controls=browser(interaction, jobs, page),
+                controls=browser(interaction, jobs, page), select_job=list_jobs.callback,
             )
 
     @work.command(name="mine", description=command_description("work.mine"))
@@ -215,7 +230,7 @@ def add_private_job_commands(
             jobs = await private_jobs_service.list_my_jobs(interaction.guild_id, interaction.user.id, page=page)
             await _send_jobs(
                 interaction, jobs, view="mine", page=page, currency_symbol=currency_symbol,
-                controls=browser(interaction, jobs, page, personal=True),
+                controls=browser(interaction, jobs, page, personal=True), select_job=list_jobs.callback,
             )
 
     @work.command(name="claim", description=command_description("work.claim"))
@@ -223,9 +238,7 @@ def add_private_job_commands(
     async def claim(interaction: discord.Interaction, job_id: app_commands.Range[int, 1]) -> None:
         async with _work_response(interaction):
             job = await private_jobs_service.claim_job(interaction.guild_id, interaction.user.id, job_id)
-            await send_private_lines(
-                interaction, _job_row(interaction.locale, job, currency_symbol), view=actions(interaction, job),
-            )
+            await show_job(interaction, job)
 
     @work.command(name="submit", description=command_description("work.submit"))
     @app_commands.describe(job_id=command_description("work.id"), evidence=command_description("work.evidence"))
@@ -234,18 +247,14 @@ def add_private_job_commands(
     ) -> None:
         async with _work_response(interaction):
             job = await private_jobs_service.submit_job(interaction.guild_id, interaction.user.id, job_id, evidence=evidence)
-            await send_private_lines(
-                interaction, _job_row(interaction.locale, job, currency_symbol), view=actions(interaction, job),
-            )
+            await show_job(interaction, job)
 
     async def apply_action(
         interaction: discord.Interaction, job_id: int, reason: str, operation: Callable[..., Awaitable[PrivateJob]],
     ) -> None:
         async with _work_response(interaction):
             job = await operation(interaction.guild_id, interaction.user.id, job_id, reason=reason)
-            await send_private_lines(
-                interaction, _job_row(interaction.locale, job, currency_symbol), view=actions(interaction, job),
-            )
+            await show_job(interaction, job)
 
     @work.command(name="accept", description=command_description("work.accept"))
     @app_commands.describe(job_id=command_description("work.id"), reason=command_description("work.reason"))
@@ -282,6 +291,4 @@ def add_private_job_commands(
             job = await private_jobs_service.resolve_job(
                 interaction.guild_id, interaction.user.id, job_id, pay=decision.value == "pay", reason=reason,
             )
-            await send_private_lines(
-                interaction, _job_row(interaction.locale, job, currency_symbol), view=actions(interaction, job),
-            )
+            await show_job(interaction, job)

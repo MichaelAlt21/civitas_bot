@@ -91,6 +91,20 @@ async def _certify(service: GovernmentService, election: Election, actor: int = 
     return await service.certify_election(GUILD, actor, election.id, reason="Independent poll verification")
 
 
+async def test_ballots_use_saved_electorate_and_deadline(pg_engine):
+    uow, government, clock = await _setup(pg_engine)
+    election = await _open(government, key="ballot")
+    (poll,) = await government.ballots(GUILD, ORDINARY)
+    assert poll.id == election.id and poll.closes_at == election.closes_at
+    assert set(poll.candidate_discord_user_ids) == {WINNER, RUNNER_UP}
+    assert not hasattr(poll, "eligible_citizen_ids") and not hasattr(poll, "reason")
+    late = CitizensService(uow, guild_id=GUILD, allowed_user_ids=(555,))
+    await late.register(GUILD, 555)
+    assert not await government.ballots(GUILD, 555)
+    clock.now = election.closes_at
+    assert not await government.ballots(GUILD, ORDINARY)
+
+
 async def test_certified_mandates_gate_treasury_and_expiry(pg_engine: AsyncEngine) -> None:
     uow, government, clock = await _setup(pg_engine)
     president = await _open(government, key="treasury-president")

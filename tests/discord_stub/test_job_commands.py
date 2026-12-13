@@ -46,6 +46,7 @@ def job_commands():
 
 def interaction(*, actor=WORKER_ID, locale=discord.Locale.russian):
     return SimpleNamespace(
+        created_at=NOW,
         locale=locale,
         guild_id=GUILD_ID,
         user=SimpleNamespace(id=actor),

@@ -18,6 +18,7 @@ NOW = datetime(2026, 12, 1, tzinfo=UTC)
 def desk():
     repo = AsyncMock(spec=AgendaRepository)
     repo.is_allowed.return_value = True
+    repo.public_sites.return_value = ()
     repo.get_profile.return_value = Citizen(5, 1, 105, CitizenStatus.VERIFIED, NOW, NOW)
     repo.get_active_court_nomination.return_value = repo.get_active_prosecutor.return_value = None
     repo.list_offices.return_value = repo.court_notices.return_value = repo.assignments.return_value = ()

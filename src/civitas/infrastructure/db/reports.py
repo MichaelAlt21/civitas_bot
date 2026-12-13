@@ -102,14 +102,17 @@ _REPORT_TOTALS = text("""
     ), article_data AS (
         SELECT article.code, article.cap,
             CASE article.code WHEN 'npc_work' THEN npc_totals.period_spent
+                WHEN 'payroll' THEN (SELECT coalesce(sum(h.daily),0) FROM career_payments p
+                    JOIN career_terms h ON h.id=p.term_id JOIN financial_transactions t ON t.id=p.transaction_id
+                    WHERE p.period_id=article.period_id AND t.created_at < :as_of)
                 WHEN 'state_contracts' THEN contract_totals.period_spent END AS spent,
-            CASE article.code WHEN 'npc_work' THEN 0
-                WHEN 'state_contracts' THEN contract_totals.period_reserved END AS reserved
+            CASE WHEN article.code IN ('npc_work','payroll') THEN 0
+                WHEN article.code='state_contracts' THEN contract_totals.period_reserved END AS reserved
         FROM budget_articles AS article
         LEFT JOIN contract_budget_approvals AS approval ON approval.period_id = article.period_id
         CROSS JOIN contract_totals CROSS JOIN npc_totals
         WHERE article.period_id = (SELECT id FROM report_period)
-            AND (article.code = 'npc_work' OR (article.code = 'state_contracts' AND approval.activated_at < :as_of))
+            AND (article.code IN ('npc_work','payroll') OR (article.code = 'state_contracts' AND approval.activated_at < :as_of))
     )
     SELECT cash.*, activity.*, contract_totals.cash_reserved,
         ARRAY(

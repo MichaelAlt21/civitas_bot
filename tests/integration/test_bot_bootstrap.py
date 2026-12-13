@@ -62,6 +62,7 @@ async def test_bot_bootstrap_wires_enabled_modules_without_discord(pg_engine, mo
         await bot.setup_hook()
         assert bot.intents.guilds
         command_names.update(command.name for command in bot.tree.get_commands(guild=bot.guild_scope))
+        assert bot.tree.get_command("jobs", guild=bot.guild_scope).get_command("careers")
         treasury = bot.tree.get_command("treasury", guild=bot.guild_scope)
         assert {command.name for command in treasury.commands} == {"budget", "approve_budget", "report"}
         wallet = bot.tree.get_command("wallet", guild=bot.guild_scope)
@@ -115,7 +116,7 @@ async def test_bot_bootstrap_wires_enabled_modules_without_discord(pg_engine, mo
 
     assert command_names == {
         "start", "citizen", "profile", "wallet", "jobs", "company", "market", "work", "assets", "treasury", "contracts",
-        "government", "election", "court", "law", "decree", "prosecutor", "help", "menu", "admin",
+        "government", "election", "court", "law", "decree", "prosecutor", "help", "menu", "admin", "city",
     }
     assert sync.await_count == 1
     async with pg_engine.connect() as connection:

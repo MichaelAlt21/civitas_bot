@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from civitas.domain.jobs import BudgetPeriod
 from civitas.domain.ledger import AccountKind
-from civitas.domain.treasury import ContractBudget, ContractStatus, StateContract
+from civitas.domain.treasury import ContractBudget, ContractStatus, Project, StateContract
 
 from .assets import PostgresAssetRepository
 from .jobs_models import BudgetArticleRow, BudgetPeriodRow
@@ -27,6 +27,7 @@ def _to_contract(row: StateContractRow, discord_user_id: int | Decimal) -> State
         id=row.id,
         guild_id=row.guild_id,
         title=row.title,
+        project=Project(row.project) if row.project else None,
         terms=row.terms,
         amount=row.amount,
         deadline=row.deadline.astimezone(UTC),
@@ -96,14 +97,15 @@ class PostgresTreasuryRepository(PostgresAssetRepository):
         self, *, guild_id: int, title: str, terms: str, amount: int, deadline: datetime,
         recipient_citizen_id: int, recipient_discord_user_id: int, recipient_company_id: int | None,
         proposer_citizen_id: int, proposal_reason: str, request_key: str, created_at: datetime,
+        project: Project | None = None,
     ) -> StateContract | None:
         row = await self._session.scalar(
             insert(StateContractRow).values(
-                guild_id=guild_id, title=title, terms=terms, amount=amount, deadline=deadline,
+                guild_id=guild_id, title=title, terms=terms, amount=amount, deadline=deadline, project=project,
                 recipient_citizen_id=recipient_citizen_id, recipient_company_id=recipient_company_id,
                 proposer_citizen_id=proposer_citizen_id, proposal_reason=proposal_reason,
                 request_key=request_key, created_at=created_at, status=ContractStatus.PROPOSED.value,
-            ).on_conflict_do_nothing(constraint="uq_state_contracts_request").returning(StateContractRow)
+            ).on_conflict_do_nothing().returning(StateContractRow)
         )
         return _to_contract(row, recipient_discord_user_id) if row is not None else None
 

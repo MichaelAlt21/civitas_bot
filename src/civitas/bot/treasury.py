@@ -13,7 +13,7 @@ from civitas.app.treasury import CONTRACT_PAGE_SIZE, TreasuryError, TreasuryServ
 from civitas.domain.ledger import LedgerError, LedgerErrorReason
 from civitas.domain.treasury import ContractBudget, ContractStatus, StateContract
 
-from .confirmation import OperationConfirmation
+from .confirmation import OperationConfirmation, OperationResult
 from .controls import Actions, Field
 from .localization import command_description, message
 from .responses import send_private_lines, via_menu
@@ -238,12 +238,18 @@ def add_treasury_commands(
                 amount=f"{contract.amount} {currency_symbol}",
             )
 
-            async def commit(click: discord.Interaction, _key: str) -> str:
+            async def commit(click: discord.Interaction, _key: str) -> str | OperationResult:
                 try:
                     updated = await apply(click.guild_id, click.user.id, contract.id, reason=reason)
                 except _TREASURY_ERRORS as error:
                     return _error_reply(click.locale, error)
-                return _contract_row(click.locale, updated, currency_symbol)
+                summary = _contract_row(click.locale, updated, currency_symbol)
+                if updated.project and (city := tree.get_command("city", guild=guild_scope)):
+                    view = Actions(click)
+                    view.button("ui.projects", city.get_command("projects").callback)
+                    view.button("ui.paper", city.get_command("paper").callback)
+                    return OperationResult(summary, view)
+                return summary
 
             confirmation = OperationConfirmation(
                 guild_id=guild_scope.id, actor_id=interaction.user.id, locale=locale, commit=commit

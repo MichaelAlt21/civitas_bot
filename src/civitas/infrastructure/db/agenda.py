@@ -21,6 +21,7 @@ from .court_case_models import CourtActDecisionRow, CourtCaseRecusalRow, CourtCa
 from .court_cases import PostgresCourtCaseRepository, _case_query, _to_case
 from .court_models import CourtAppointmentRow, CourtApprovalRow, CourtNominationRow, CourtRemovalProposalRow
 from .government import _effective_office_end
+from .city import city_sites
 from .government_models import PublicOfficeRow
 from .jobs_models import WorkClaimRow, WorkTaskRow
 from .law_models import LawConfirmationRow, LawRevisionRow
@@ -43,6 +44,9 @@ def _open_appeals(guild_id: int):
 
 
 class PostgresAgendaRepository(PostgresCourtCaseRepository):
+    async def public_sites(self, guild_id):
+        return tuple(site for site, _ in await city_sites(self._session, guild_id))
+
     async def assignments(self, actor: Citizen, now: datetime, offices: set[str]) -> list[Notice]:
         uid, gid = actor.id, actor.guild_id
         items = []
