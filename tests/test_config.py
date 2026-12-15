@@ -26,6 +26,30 @@ def test_parses_settings_without_revealing_secrets(env: dict[str, str]) -> None:
     assert "local-password" not in repr(settings)
 
 
+def test_district_growth_uses_optional_increasing_thresholds(env):
+    assert load_settings(env).district_rules.client_thresholds == (1, 3, 6)
+    env["CIVITAS_TOWER_THRESHOLDS"] = "2, 4, 8"
+    rules = load_settings(env).district_rules
+    assert [rules.level(n) for n in (0, 1, 2, 4, 8, 15)] == [1, 1, 2, 3, 4, 4]
+    for bad in ("1,2", "1,2,3,4", "1,1,4", "-1,3,6", "free,1,2"):
+        env["CIVITAS_TOWER_THRESHOLDS"] = bad
+        with pytest.raises(ConfigurationError, match="CIVITAS_TOWER_THRESHOLDS"):
+            load_settings(env)
+
+
+def test_city_offset_and_future_terms(env):
+    assert load_settings(env).city_utc_offset == 3
+    assert load_settings(env).capsule_terms == (1, 2, 3)
+    env.update(CIVITAS_CITY_UTC_OFFSET="-6", CIVITAS_CAPSULE_TERMS="1, 4, 7")
+    assert load_settings(env).city_utc_offset == -6
+    assert load_settings(env).capsule_terms == (1, 4, 7)
+    for key, values in (("CIVITAS_CITY_UTC_OFFSET", ("-13", "15", "a")),
+                        ("CIVITAS_CAPSULE_TERMS", ("0", "1,1", "2,1", "10", "one"))):
+        for value in values:
+            with pytest.raises(ConfigurationError, match=key):
+                load_settings({**env, key: value})
+
+
 def test_omitted_allowlist_admits_nobody(env: dict[str, str]) -> None:
     del env["CIVITAS_ALLOWED_USER_IDS"]
 

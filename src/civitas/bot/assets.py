@@ -13,11 +13,13 @@ from civitas.domain.assets import Asset, AssetKind, AssetResale, AssetResaleStat
 from civitas.domain.ledger import LedgerError
 from civitas.domain.market import Company
 
-from .confirmation import OperationConfirmation
-from .controls import Actions
+from .confirmation import OperationConfirmation, OperationResult
+from .controls import Actions, Field, Form
 from .graphics import document
 from .menu_forms import form_button
 from .localization import command_description, message
+from .property_library import PROPERTIES, listing_name, localized
+from .property_art import property_card
 from .responses import send_private_lines, via_menu
 
 _ASSET_ERRORS = (CitizenshipAccessError, AssetError, LedgerError)
@@ -126,6 +128,57 @@ def add_asset_commands(
     assets.add_command(staff)
     tree.add_command(assets, guild=guild_scope)
 
+    async def templates(click):
+        await click.response.defer(ephemeral=True, thinking=True)
+        if not asset_service.can_issue(click.guild_id, click.user.id):
+            await send_private_lines(click, message(click.locale, "assets.error.staff_required"))
+            return
+
+        async def choose(selection, index):
+            item = PROPERTIES[index]
+
+            async def preview(submission, price, reason):
+                async with _asset_response(submission):
+                    loc = submission.locale
+                    if price < 1:
+                        await send_private_lines(submission, message(loc, "ui.invalid", field=message(loc, "assets.ask_price")))
+                        return
+                    name, story = item.copy(loc)
+
+                    async def publish(confirm, key):
+                        try:
+                            asset = await asset_service.issue_asset(
+                                confirm.guild_id, confirm.user.id, kind=item.kind, name=item.name,
+                                purpose=item.purpose, price=price, reason=reason, idempotency_key=key,
+                            )
+                        except _ASSET_ERRORS as error:
+                            return _error_reply(confirm.locale, error)
+                        panel = Actions(confirm)
+                        panel.button("assets.templates", templates)
+                        panel.button("ui.catalog", catalog.callback)
+                        return OperationResult(message(confirm.locale, "assets.issue.done", id=str(asset.id)), panel)
+
+                    confirmation = OperationConfirmation(
+                        guild_id=guild_scope.id, actor_id=submission.user.id, locale=loc, commit=publish,
+                    )
+                    await confirmation.show(submission, message(
+                        loc, "assets.publish_preview", name=name, kind=message(loc, f"assets.kind.{item.kind.value}"),
+                        story=story, price=f"{price} {currency_symbol}", reason=_label(reason),
+                    ))
+
+            await selection.response.send_modal(Form(
+                selection, item.copy(selection.locale)[0],
+                (Field("assets.ask_price", 18, number=True), Field("ui.reason", 200)), preview,
+            ))
+
+        view = Actions(click)
+        view.select("assets.pick_template", (
+            (i, message(click.locale, f"assets.kind.{item.kind.value}") + " · " + item.copy(click.locale)[0])
+            for i, item in enumerate(PROPERTIES)
+        ), choose, descriptions={i: item.copy(click.locale)[1] for i, item in enumerate(PROPERTIES)})
+        view.button("ui.catalog", catalog.callback)
+        await send_private_lines(click, message(click.locale, "assets.template_help"), view=view)
+
     @assets.command(name="catalog", description=command_description("assets.catalog"))
     @app_commands.describe(
         asset_id=command_description("assets.asset_id"), page=command_description("assets.page")
@@ -138,22 +191,46 @@ def add_asset_commands(
         locale = interaction.locale
         async with _asset_response(interaction):
             if asset_id is not None:
-                asset = await asset_service.asset_info(interaction.guild_id, interaction.user.id, asset_id)
+                asset = localized(await asset_service.asset_info(interaction.guild_id, interaction.user.id, asset_id), locale)
+                companies = await asset_service.buyer_companies(interaction.guild_id, interaction.user.id)
                 view = Actions(interaction)
                 view.button("ui.buy", partial(buy.callback, asset_id=asset.id), style=discord.ButtonStyle.primary)
-                view.button("ui.catalog", catalog.callback)
+                if len(companies) == 1:
+                    view.button("ui.buy_company", partial(buy.callback, asset_id=asset.id, buyer_company_id=companies[0].id))
+                elif len(companies) > 1:
+                    async def company_page(click, *, page=1):
+                        await click.response.defer(ephemeral=True, thinking=True)
+
+                        async def choose_company(selection, company_id):
+                            await buy.callback(selection, asset.id, company_id)
+
+                        panel = Actions(click)
+                        panel.select("ui.buy_company", ((c.id, c.name) for c in companies[(page-1)*25:page*25]),
+                                     choose_company)
+                        panel.pages(company_page, page, len(companies) > page * 25)
+                        await send_private_lines(click, _catalog_row(click.locale, asset, currency_symbol), view=panel)
+
+                    view.button("ui.buy_company", company_page)
+                view.button("ui.catalog", partial(catalog.callback, page=page))
                 await send_private_lines(
                     interaction,
                     _catalog_row(locale, asset, currency_symbol),
                     discord.utils.escape_markdown(asset.purpose), view=view,
+                    draw=partial(property_card, locale, asset.kind, asset.id, asset.name, f"{asset.price} {currency_symbol}"),
                 )
                 return
 
             listings = await asset_service.catalog(interaction.guild_id, interaction.user.id, page=page)
+            listings = tuple(localized(asset, locale) for asset in listings)
             view = Actions(interaction)
             view.select("ui.asset", ((a.id, f"#{a.id} · {a.price} {currency_symbol} · {a.name}") for a in listings),
-                        catalog.callback)
+                        partial(catalog.callback, page=page), descriptions={a.id: " ".join(a.purpose.split()) for a in listings})
             view.pages(catalog.callback, page, len(listings) == ASSET_PAGE_SIZE)
+            view.button("ui.owned", mine.callback)
+            if resale_command := assets.get_command("resale"):
+                view.button("ui.resale", resale_command.callback)
+            if asset_service.can_issue(interaction.guild_id, interaction.user.id) is True:
+                view.button("assets.templates", templates)
             await _show_page(
                 interaction, view=view,
                 section="catalog",
@@ -188,8 +265,9 @@ def add_asset_commands(
                     if not asset:
                         await send_private_lines(click, message(click.locale, "menu.expired"))
                         return
-                    owner = click.user.display_name if company_id is None else message(
-                        click.locale, "art.company_owner", id=str(company_id),
+                    asset = localized(asset, click.locale)
+                    owner = click.user.display_name if asset.owner_company_id is None else message(
+                        click.locale, "art.company_owner", id=str(asset.owner_company_id),
                     )
                     fields = (
                         (message(click.locale, "art.owner"), owner),
@@ -198,18 +276,23 @@ def add_asset_commands(
                     )
                     panel = Actions(click)
                     sell_command = assets.get_command("sell")
-                    if sell_command and company_id is None:
+                    if sell_command and asset.owner_company_id is None:
                         form_button(panel, "menu.resell", sell_command, asset_id=asset_id)
-                    panel.button("ui.owned", partial(mine.callback, company_id=company_id))
+                    panel.button("ui.owned", partial(mine.callback, company_id=company_id, page=page))
                     await send_private_lines(
                         click, _owned_row(click.locale, asset), discord.utils.escape_markdown(asset.purpose),
                         title=message(click.locale, "art.asset"), view=panel,
                         draw=partial(document, click.locale, "asset", asset.id, asset.name, fields),
                     )
 
-            view.select("art.doc", ((a.id, f"#{a.id} · {a.name}") for a in owned), certificate)
+            owned = tuple(localized(asset, locale) for asset in owned)
+            view.select("art.doc", ((a.id, f"#{a.id} · {a.name}") for a in owned), certificate,
+                        descriptions={a.id: message(locale, "assets.owner.personal") if a.owner_company_id is None
+                                      else message(locale, "assets.owner.company", id=str(a.owner_company_id)) for a in owned})
             view.pages(partial(mine.callback, company_id=company_id), page, len(owned) == ASSET_PAGE_SIZE)
             view.button("ui.catalog", catalog.callback)
+            if resale_command := assets.get_command("resale"):
+                view.button("ui.resale", resale_command.callback)
             await _show_page(
                 interaction, view=view,
                 section="mine",
@@ -233,7 +316,7 @@ def add_asset_commands(
             quote = await asset_service.quote_asset(
                 interaction.guild_id, interaction.user.id, asset_id, buyer_company_id=buyer_company_id
             )
-            asset = quote.asset
+            asset = localized(quote.asset, locale)
             prompt = message(
                 locale,
                 "assets.buy.preview",
@@ -243,20 +326,24 @@ def add_asset_commands(
                 owner=_owner_label(locale, quote.buyer_company),
             )
 
-            async def commit(click: discord.Interaction, key: str) -> str:
+            async def commit(click: discord.Interaction, key: str) -> str | OperationResult:
                 try:
                     receipt = await asset_service.buy_asset(
                         click.guild_id, click.user.id, quote, idempotency_key=key
                     )
                 except _ASSET_ERRORS as error:
                     return _error_reply(click.locale, error)
-                return message(
+                result = message(
                     click.locale,
                     "assets.buy.done",
                     id=str(receipt.asset_id),
                     price=f"{receipt.price} {currency_symbol}",
                     owner=_owner_label(click.locale, quote.buyer_company),
                 )
+                panel = Actions(click)
+                panel.button("ui.owned", mine.callback)
+                panel.button("ui.catalog", catalog.callback)
+                return OperationResult(result, panel)
 
             confirmation = OperationConfirmation(
                 guild_id=guild_scope.id, actor_id=interaction.user.id, locale=locale, commit=commit
@@ -300,7 +387,7 @@ def add_asset_commands(
 
 
 def _resale_row(locale: discord.Locale, offer: AssetResale, currency_symbol: str) -> str:
-    return message(
+    row = message(
         locale,
         "assets.resale.row",
         id=str(offer.id),
@@ -308,6 +395,7 @@ def _resale_row(locale: discord.Locale, offer: AssetResale, currency_symbol: str
         price=f"{offer.price} {currency_symbol}",
         status=message(locale, f"assets.resale.status.{offer.status.value.lower()}"),
     )
+    return f"{_label(listing_name(offer.asset_name, locale))} · {row}" if offer.asset_name else row
 
 
 def _resale_terms(locale: discord.Locale, offer: AssetResale, currency_symbol: str) -> str:
@@ -358,11 +446,13 @@ def _add_resale_commands(
                 price=price,
                 idempotency_key=str(interaction.id),
             )
+            view = Actions(interaction)
+            view.button("ui.resale", resale.callback)
             await send_private_lines(
                 interaction,
                 message(locale, "assets.resale.created", id=str(offer.id), buyer=f"<@{buyer.id}>"),
                 _resale_row(locale, offer, currency_symbol),
-                _resale_terms(locale, offer, currency_symbol),
+                _resale_terms(locale, offer, currency_symbol), view=view,
             )
 
     @assets.command(name="resale", description=command_description("assets.resale"))
@@ -398,9 +488,14 @@ def _add_resale_commands(
             offers = await service.list_resale_offers(interaction.guild_id, interaction.user.id, page=page_number)
             view = Actions(interaction)
             view.select("ui.asset", (
-                (o.id, f"#{o.id} · {o.price} {currency_symbol} · #{o.asset_id}") for o in offers
-            ), resale.callback)
+                (o.id, f"#{o.id} · {o.price} {currency_symbol} · {listing_name(o.asset_name, locale) or '#'+str(o.asset_id)}")
+                for o in offers
+            ), resale.callback, descriptions={
+                o.id: message(locale, f"assets.resale.status.{o.status.value.lower()}") for o in offers
+            })
             view.pages(resale.callback, page_number, len(offers) == ASSET_PAGE_SIZE)
+            view.button("ui.owned", assets.get_command("mine").callback)
+            view.button("ui.catalog", assets.get_command("catalog").callback)
             await _show_page(
                 interaction, view=view,
                 section="resale",
@@ -417,7 +512,7 @@ def _add_resale_commands(
         locale = interaction.locale
         async with _asset_response(interaction):
             quote = await service.quote_resale(interaction.guild_id, interaction.user.id, offer_id)
-            offer, asset = quote.offer, quote.asset
+            offer, asset = quote.offer, localized(quote.asset, locale)
             if offer.status == AssetResaleStatus.COMPLETED:
                 await send_private_lines(interaction, _resale_receipt(locale, offer, currency_symbol))
                 return

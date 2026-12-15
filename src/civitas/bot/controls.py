@@ -81,8 +81,8 @@ class Actions(discord.ui.View):
     async def on_error(self, interaction, error, item):
         await component_error(interaction, error)
 
-    def button(self, key: str, action: Action, *, style=discord.ButtonStyle.secondary) -> None:
-        button = discord.ui.Button(label=message(self.locale, key), style=style, row=1)
+    def button(self, key: str, action: Action, *, style=discord.ButtonStyle.secondary, row=1) -> None:
+        button = discord.ui.Button(label=message(self.locale, key), style=style, row=row)
         button.callback = action
         self.add_item(button)
 

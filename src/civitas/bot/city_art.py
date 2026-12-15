@@ -5,10 +5,14 @@ from io import BytesIO
 from math import cos, pi, sin
 from random import Random
 
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw
 
+from civitas.app.seasons import Conditions
+
+from .festival_art import air, decorate_centre, precipitation
 from .graphics import WIDTH, _font
-from .illustration import PAPER, SCALE, Canvas
+from .illustration import PAPER, SCALE
+from .lighting import heavens, illuminate, lampposts, sky
 
 HEIGHT = 546
 INK = "#0A1B30"
@@ -68,7 +72,7 @@ def _trees(p, x, y, size):
         p.line("#44948A", (x+dx-5, y-h*.40), (x+dx, y-h*.92))
 
 
-def _river(p):
+def _river(p, phase):
     p.box("#123550", 0, 231, WIDTH, 188)
     for y, col in ((239, "#448591"), (259, "#286276"), (285, "#174760")):
         p.box(col, 0, y, WIDTH, 26)
@@ -77,7 +81,9 @@ def _river(p):
         x, y = rng.randrange(WIDTH), rng.randrange(241, 324)
         tone = rng.choice(("#479098", "#83C3B1", "#0F304D", "#216375"))
         if abs(x-540) < rng.randrange(20, 159):
-            tone = rng.choice((GOLD, "#E2855B", PAPER))
+            tone = rng.choice(("#8BCBE8", MINT, PAPER) if phase in ("day", "night") else (GOLD, "#E2855B", PAPER))
+        if phase == "night" and min(abs(x-u) for u in (90, 180, 270, 810, 900, 990)) < 16:
+            tone = GOLD
         p.box(tone, x, y, rng.randrange(3, 39), rng.choice((.5, 1, 2)))
     # Arched stone approaches at each end leave a shipping lane in the centre.
     for x in (0, 810):
@@ -256,14 +262,18 @@ def _plaque(draw, x, y, number, title):
 
 
 @lru_cache(maxsize=8)
-def atlas(labels: tuple[tuple[int, str], ...], state=(), locale="en") -> bytes:
+def atlas(labels: tuple[tuple[int, str], ...], state=(), locale="en", districts=None, phase="evening",
+          scene=Conditions()) -> bytes:
     """Cache only localized shortcuts and public construction stages."""
-    ramp = Image.linear_gradient("L").resize((WIDTH*SCALE, HEIGHT*SCALE))
-    p = Canvas(ImageOps.colorize(ramp, "#203658", "#FFCA83", mid="#D67767", midpoint=43, whitepoint=68))
-    _sky(p)
+    p = sky(HEIGHT, 150, phase)
+    if phase == "evening":
+        _sky(p)
+    else:
+        heavens(p, phase, 361, 103 if phase == "morning" else 67, 37)
+    air(p, scene, phase)
     rng = Random(74)
     _skyline(p, 199, rng, "#263958", "#192944")
-    _river(p)
+    _river(p, phase)
     _skyline(p, 418, rng, "#134254", "#102D44")
     p.box(INK, 0, 418, WIDTH, 136)
     for y in (201, 451):
@@ -273,18 +283,39 @@ def atlas(labels: tuple[tuple[int, str], ...], state=(), locale="en") -> bytes:
         p.box(BRONZE, 0, y-10, WIDTH, 2)
     for index, _ in labels:
         _LANDMARKS[index](p, 196 + index%3*344)
+    if phase in ("night", "evening"):
+        for baseline in (190, 443):
+            lampposts(p, (41, 345, 390, 690, 735, 1039), baseline)
+        if any(i == 0 for i, _ in labels):
+            for x, y in ((121, 99), (269, 94), (196, 64)):
+                for b in range(y+36, 178, 31):
+                    for col in (-26, -7, 12):
+                        p.box(GOLD, x+col+2, b+3, 7, 12)
+                        p.box(PAPER, x+col+2, b+3, 3, 12)
+    decorate_centre(p, scene, phase, {i for i, _ in labels})
     image = p.image.resize((WIDTH, HEIGHT), Image.Resampling.LANCZOS)
+    illuminate(image, phase, 452)
+    precipitation(image, scene, phase, 452)
     draw = ImageDraw.Draw(image)
     for index, title in labels:
         _plaque(draw, 196 + index%3*344, 213 + index//3*275, index+1, title)
     if state:
-        from .waterfront import waterfront
-        strip = Image.open(BytesIO(waterfront(locale, state)))
+        from .waterfront import overview
+        strip = overview(locale, state, phase, scene)
         combined = Image.new("RGB", (WIDTH, 535 + strip.height + 12), INK)
         combined.paste(image)
         combined.paste(strip, (0, 535))
         image, draw = combined, ImageDraw.Draw(combined)
         draw.line((0, 534, WIDTH, 534), GOLD, 2)
+    if districts and (districts.towers or districts.monuments):
+        from .district_art import skyline
+        strip = skyline(locale, districts, phase, scene)
+        base = image.height-11
+        combined = Image.new("RGB", (WIDTH, base+strip.height+12), INK)
+        combined.paste(image)
+        combined.paste(strip, (0, base))
+        image, draw = combined, ImageDraw.Draw(combined)
+        draw.line((0, base, WIDTH, base), GOLD, 2)
     draw.rectangle((0, 0, WIDTH-1, image.height-1), outline=INK, width=12)
     draw.rectangle((12, 12, WIDTH-13, image.height-13), outline=GOLD)
     for x in (12, WIDTH-13):

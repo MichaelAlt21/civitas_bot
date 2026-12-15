@@ -7,6 +7,7 @@ import pytest
 from sqlalchemy import text
 
 from civitas.app.admission import AdmissionService
+from civitas.app.career_library import PROFESSIONS
 from civitas.app.careers import CareerError, CareerService, DAY, Terms, weekly_cost
 from civitas.app.wallet import WalletFunding
 from civitas.domain.ledger import AccountKind, LedgerError
@@ -93,6 +94,31 @@ async def test_last_slot_and_config_races(pg_engine):
     await service.tick()
     async with pg_engine.connect() as conn:
         assert await conn.scalar(text("SELECT count(*) FROM career_payments")) == 0
+
+
+async def test_template_rechecks_free_seat_and_fund_under_catalog_lock(pg_engine):
+    service, _, _ = await setup(pg_engine)
+    catalog = await service.catalog(G, ADMIN, admin=True)
+    it = catalog.positions[-1]
+    terms = PROFESSIONS[-1].terms
+    with pytest.raises(CareerError, match="denied"):
+        await service.allocate(G, A, catalog.revision, terms, it.id)
+    with pytest.raises(CareerError, match="limit"):
+        await service.allocate(G, ADMIN, catalog.revision, terms)
+    await service.hire(G, A, it, catalog.revision, "take-it")
+    with pytest.raises(CareerError, match="occupied"):
+        await service.allocate(G, ADMIN, catalog.revision, terms, it.id)
+    active = await service.catalog(G, A)
+    assert active.current.career_id == it.id and weekly_cost(active.positions) == 238
+    await service.quit(G, A, active.current.id)
+    results = await asyncio.gather(*(
+        service.allocate(G, ADMIN, catalog.revision, terms, it.id) for _ in range(2)
+    ), return_exceptions=True)
+    assert [str(r) for r in results if isinstance(r, Exception)] == ["stale"]
+    fresh = await service.catalog(G, ADMIN, admin=True)
+    assert fresh.find(it.id).terms.slots == 0
+    assert sum(p.terms == terms for p in fresh.positions) == 1
+    assert weekly_cost(fresh.positions) == 238
 
 
 async def test_no_money_no_budget_spend(pg_engine):

@@ -9,6 +9,12 @@ class Project(StrEnum):
     PARK = "park"
     THEATRE = "theatre"
     OBSERVATORY = "observatory"
+    LIGHTHOUSE = "lighthouse"
+    MARINA = "marina"
+    TERMINAL = "terminal"
+    MUSEUM = "museum"
+    LIBRARY = "library"
+    GALLERY = "gallery"
 
 
 class ContractStatus(StrEnum):

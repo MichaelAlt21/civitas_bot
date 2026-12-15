@@ -19,7 +19,8 @@ _SECTIONS = {
 _PAGE_SIZE = 8
 # Only direct, read-only entry points. Each still checks access on the current interaction.
 _SHORTCUTS = {
-    "city": {"city projects": "projects", "city paper": "paper"},
+    "city": {"city projects": "projects", "city paper": "paper", "city towers": "towers",
+             "city history": "history_lane", "city chronicle": "chronicle"},
     "citizen": {"menu": "home", "profile": "profile"},
     "wallet": {"wallet balance": "balance", "wallet history": "history"},
     "jobs": {"jobs list": "jobs", "jobs careers": "careers", "work list": "work", "work mine": "work_mine"},

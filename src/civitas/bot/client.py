@@ -19,6 +19,7 @@ from .guide import show_guide
 from .localization import CommandTranslator, command_description, message
 from .menu import show_menu
 from .portraits import passport_images
+from .property_library import listing_name
 from .wallet import add_wallet_commands
 
 if TYPE_CHECKING:
@@ -205,7 +206,8 @@ class CivitasBot(discord.Client):
             if details is not None:
                 sections = (
                     ("offices", tuple(message(locale, f"profile.office.{office.value.lower()}") for office in details.offices)),
-                    ("companies", details.companies), ("assets", details.assets),
+                    ("companies", details.companies),
+                    ("assets", tuple(listing_name(name, locale) for name in details.assets)),
                 )
                 for key, values in sections:
                     shown = ", ".join(discord.utils.escape_markdown(name) for name in values) or message(locale, "profile.none")

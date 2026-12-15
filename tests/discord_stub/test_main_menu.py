@@ -19,6 +19,7 @@ from civitas.bot.localization import message
 from civitas.bot import admin, appeals, assets, court, government, jobs, law, market, private_jobs
 from civitas.bot import graphics, prosecutor, receipts, reports, treasury
 from civitas.bot.city_art import atlas
+from civitas.bot.city import add_city_commands
 from civitas.bot.finance_art import treasury as treasury_chart
 from civitas.bot.client import create_bot
 from civitas.bot.menu import MainMenu
@@ -56,7 +57,9 @@ def bot():
         order_access=AsyncMock(return_value=(ORDER, ORDER.seller_citizen_id)), is_arbiter=Mock(return_value=False),
         list_orders=AsyncMock(return_value=()),
     ))
-    assets.add_asset_commands(tree, **scope, asset_service=Mock(resale_enabled=True))
+    assets.add_asset_commands(tree, **scope, asset_service=Mock(
+        resale_enabled=True, catalog=AsyncMock(return_value=()), can_issue=Mock(return_value=False),
+    ))
     private_jobs.add_private_job_commands(tree, **scope, private_jobs_service=Mock())
     treasury.add_treasury_commands(tree, **scope, treasury_service=AsyncMock())
     receipts.add_receipt_commands(tree, **scope, service=Mock(), currency_symbol="₵")
@@ -83,6 +86,16 @@ async def menu(bot, **kwargs):
     assert payload["ephemeral"]
     assert Image.open(payload["file"].fp).size == (1080, 546)
     return payload["view"]
+
+
+async def test_catalog_opens_directly_from_picker_and_empty_view_offers_next_steps(bot):
+    panel = await menu(bot)
+    request = interaction(bot)
+    await panel._launch(request, name="assets catalog")
+    request.response.send_modal.assert_not_awaited()
+    payload = request.followup.send.await_args.kwargs
+    labels = {getattr(c, "label", None) for c in payload["view"].children}
+    assert {"Моё имущество", "Перепродажа"} <= labels and "Шаблоны имущества" not in labels
 
 
 @pytest.mark.parametrize("locale", [discord.Locale.russian, discord.Locale.american_english])
@@ -317,7 +330,8 @@ async def test_panorama_matches_button_order_and_preserves_missing_positions(bot
     expected = [(i, message(locale, f"art.{key}")) for i, key in enumerate(labels) if with_jobs or i != 2]
     card, = payload["attachments"]
     assert message(locale, "menu.map_hint") in payload["embed"].description
-    assert card.fp.read() == atlas(tuple(expected))
+    from civitas.app.seasons import city_time, conditions
+    assert card.fp.read() == atlas(tuple(expected), phase="night", scene=conditions(city_time(START, 3)))
     assert card.description == " · ".join(f"{i + 1:02d} {label}" for i, label in expected)
     for item, (i, label) in zip(buttons, expected, strict=True):
         assert item.label == f"{i + 1:02d}  {label}"
@@ -418,6 +432,7 @@ async def test_switching_away_while_office_card_loads_keeps_the_last_selection(b
 
 @pytest.mark.parametrize("locale", [discord.Locale.russian, discord.Locale.american_english])
 async def test_personal_panels_and_all_notice_routes_are_serializable(bot, locale):
+    add_city_commands(bot.tree, guild_scope=bot.guild_scope, service=Mock(), treasury=AsyncMock(), symbol="₵")
     data = Agenda(True, (*PANELS, "commission"), tuple(Notice(kind, i + 1, START) for i, kind in enumerate(ROUTES)),
                   Diagnostics(True, 1, 0, 0, 2, 1, 4))
     payload = await personal_menu(bot, data, locale)

@@ -75,6 +75,23 @@ def private_reply(command):
 
 
 @pytest.mark.asyncio
+async def test_empty_company_list_offers_registration_and_lookup(market_commands):
+    service, _, companies, _ = market_commands
+    service.list_owned_companies.return_value = ()
+    request = interaction()
+    await companies.get_command("info").callback(request)
+    buttons = request.followup.send.await_args.kwargs["view"].children
+    expected = {"Открыть фирму": ["name", "activity"], "Найти по номеру": ["company_id"]}
+    assert {b.label for b in buttons} == expected.keys()
+    for button in buttons:
+        click = interaction()
+        click.response.send_modal = AsyncMock()
+        await button.callback(click)
+        modal = click.response.send_modal.await_args.args[0]
+        assert [p.name for p in modal.parameters] == expected[button.label]
+
+
+@pytest.mark.asyncio
 async def test_market_metadata_is_guild_only_and_localized(market_commands):
     _, tree, companies, market = market_commands
     assert tree.get_commands() == []

@@ -14,10 +14,12 @@ from .city_art import atlas
 from .controls import Actions, confirm_action
 from .graphics import artwork, cards_enabled
 from .guide import staff_scope
+from .lighting import lighting
 from .localization import language_for_locale, message
 from .menu_forms import CommandForm, description
 from .office_art import PALETTE, office_card
 from .waterfront import stages
+from .weather import forecast, scenery
 
 _DISTRICTS = {
     "profile": "art.citizen", "wallet balance": "art.bank", "jobs list": "art.jobs",
@@ -27,11 +29,12 @@ _DISTRICTS = {
 # Each section has at most one action picker, plus shortcuts for frequent tasks.
 SECTIONS = {
     "home": ("menu.home", "🏛️", tuple(_DISTRICTS)),
-    "city": ("city.title", "🌆", ("city projects", "city paper")),
+    "city": ("city.title", "🌆", ("city projects", "city towers", "city history", "city paper", "city chronicle",
+                                 "city capsules")),
     "citizen": ("menu.hub", "🪪", ("profile", "citizen register", "help")),
     "wallet": ("guide.wallet", "💳", ("wallet balance", "wallet transfer", "wallet history")),
     "jobs": ("guide.jobs", "💼", ("jobs list", "jobs careers", "work list", "work mine")),
-    "market": ("guide.market", "🏢", ("company info", "market list", "market order", "assets catalog", "assets mine")),
+    "market": ("guide.market", "🏢", ("company info", "market list", "market order", "assets catalog", "assets mine", "assets resale")),
     "government": ("guide.government", "🏛️", ("government offices", "election results", "treasury report", "contracts list")),
     "case": ("menu.case", "⚖️", ("court case list", "court case civil", "court case decision")),
     "justice": ("menu.justice", "📜", ("court current", "prosecutor current", "court appeal show")),
@@ -41,6 +44,10 @@ SECTIONS = {
 }
 _SHORT = {
     "city projects": "ui.projects", "city paper": "ui.paper",
+    "city towers": "ui.towers", "city history": "ui.history_lane",
+    "city chronicle": "ui.chronicle",
+    "city capsules": "ui.capsules",
+    "assets resale": "ui.resale",
     "profile": "ui.profile", "citizen register": "start.register_button", "help": "guide.title",
     "wallet balance": "ui.balance", "wallet history": "ui.history", "wallet transfer": "menu.transfer",
     "jobs careers": "ui.careers", "jobs list": "ui.jobs", "work list": "ui.work", "work mine": "ui.work_mine", "company info": "menu.company",
@@ -65,6 +72,11 @@ _GROUPS = {
     "court": "justice", "prosecutor": "justice", "law": "laws", "decree": "laws",
 }
 _CONFIRM = {"citizen register", "election commission open_impeachment"}
+_BROWSE = {
+    "city towers", "city history", "assets catalog", "assets mine", "assets resale",
+    "jobs list", "work list", "work mine", "market list", "market order", "company info",
+    "court case list", "law list", "decree list", "contracts list",
+}
 _LOG = logging.getLogger(__name__)
 
 
@@ -224,16 +236,23 @@ class MainMenu(Actions):
         if name in _CONFIRM:
             prompt = f"**{message(interaction.locale, 'menu.review')}**\n{description(interaction.locale, command)}"
             await confirm_action(interaction, prompt, run)
-        elif command.parameters and not (shortcut and all(not p.required for p in command.parameters)):
+        elif command.parameters and (any(p.required for p in command.parameters)
+                                     or not (shortcut or name in _BROWSE)):
             await interaction.response.send_modal(CommandForm(interaction, command, run))
         else:
             await run(interaction)
 
     async def presentation(self, interaction, embed):
         enabled = cards_enabled(interaction)
-        draw = partial(atlas, tuple(self.home_labels.items())) if self.section == "home" else None
-        if draw and self.agenda.sites:
-            draw = partial(draw, stages(self.agenda.sites), language_for_locale(self.locale))
+        draw = None
+        if self.section == "home" and not self.unavailable:
+            scene = await scenery(interaction)
+            embed.description = (embed.description or "") + "\n\n" + forecast(self.locale, scene)
+            draw = partial(atlas, tuple(self.home_labels.items()), phase=lighting(interaction), scene=scene)
+        districts = self.agenda.districts
+        if draw and (self.agenda.sites or districts.towers or districts.monuments):
+            state = stages(self.agenda.sites) if self.agenda.sites else ()
+            draw = partial(draw, state, language_for_locale(self.locale), districts)
         term = self.mandates.get(self.section)
         if term:
             draw = partial(office_card, language_for_locale(self.locale), term)
@@ -250,6 +269,12 @@ class MainMenu(Actions):
                 files["file"].description += " · " + status
             else:
                 embed.description += "\n\n" + status
+        if self.section == "home" and (districts.towers or districts.monuments):
+            summary = message(self.locale, "district.skyline", n=str(len(districts.towers)), m=str(districts.monuments))
+            if files:
+                files["file"].description += " · " + summary
+            else:
+                embed.description += "\n\n" + summary
         if term and not files:
             embed.description += "\n" + message(
                 self.locale, "office.progress", start=discord.utils.format_dt(term.starts_at, "d"),
@@ -317,7 +342,8 @@ class MainMenu(Actions):
         if self.section == "home":
             actions = {name: self.commands[name] for name in
                        ("citizen register", "profile", "wallet transfer", "work mine", "government offices",
-                        "treasury report", "law list", "help") if name in self.commands}
+                        "treasury report", "law list", "city towers", "city history", "city chronicle",
+                        "city calendar", "help") if name in self.commands}
             if not self.agenda.registered:
                 self.button("start.register_button", partial(self._launch, name="citizen register"),
                             style=discord.ButtonStyle.success)

@@ -4,12 +4,10 @@ from io import BytesIO
 
 from PIL import Image, ImageOps
 
-from civitas.domain.treasury import Project
-
 from .city_art import atlas
 from .graphics import WIDTH, _Print, _font
 from .localization import language_for_locale, message
-from .waterfront import waterfront
+from .waterfront import DISTRICTS, district_of, waterfront
 
 INK = "#192C36"
 PAPER = "#F6EBD3"
@@ -46,8 +44,9 @@ def front_page(locale, items, page=1):
     caption = message(locale, "paper.front")
     if lead.draft.project:
         # Editorial illustration of the design, independent of construction status.
-        x = 196 + 344 * tuple(Project).index(lead.draft.project)
-        row = waterfront(language_for_locale(locale), ("paid",)*3)
+        district = district_of(lead.draft.project)
+        x = 196 + 344 * DISTRICTS[district].index(lead.draft.project)
+        row = waterfront(language_for_locale(locale), ("paid",)*3, district)
         town = Image.open(BytesIO(row)).crop((x-169, 12, x+169, 197))
         caption = message(locale, "city."+lead.draft.project.value).upper()
     else:

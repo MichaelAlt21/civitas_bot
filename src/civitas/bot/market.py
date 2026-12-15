@@ -221,10 +221,12 @@ def add_market_commands(
                     await _reply(interaction, message(locale, "company.info.id_required"))
                     return
                 records = await market_service.list_owned_companies(interaction.guild_id, interaction.user.id)
-                if not records:
-                    await _reply(interaction, message(locale, "company.list.empty"))
-                    return
                 view = Actions(interaction)
+                form_button(view, "ui.find_company", info, balance=False)
+                if not records:
+                    form_button(view, "ui.create_company", register)
+                    await _reply(interaction, message(locale, "company.list.empty"), view=view)
+                    return
                 view.select("menu.company", ((c.id, f"#{c.id} · {c.name}") for c in records[:25]), info.callback)
                 await _reply(interaction, message(locale, "company.list.title"),
                              *(_company_card(locale, c) for c in records), view=view)
@@ -245,10 +247,16 @@ def add_market_commands(
             view = Actions(interaction)
             if company.owner_discord_user_id == interaction.user.id:
                 view.button("ui.balance", partial(info.callback, company_id=company_id, balance=True))
+                assets = tree.get_command("assets", guild=guild_scope)
+                if assets and (mine := assets.get_command("mine")):
+                    view.button("ui.company_assets", partial(mine.callback, company_id=company_id), row=3)
                 form_button(view, "menu.offer", publish_offer, company_id=company_id)
                 work = tree.get_command("work", guild=guild_scope)
                 if work and work.get_command("publish"):
                     form_button(view, "art.publish", work.get_command("publish"), company_id=company_id)
+            city = tree.get_command("city", guild=guild_scope)
+            if city and (towers := city.get_command("towers")):
+                view.button("ui.towers", partial(towers.callback, company_id=company_id))
             view.button("menu.company", info.callback)
             await _reply(interaction, *parts, view=view, title=message(locale, "art.company"),
                          draw=partial(document, locale, "company", company.id, company.name, fields))

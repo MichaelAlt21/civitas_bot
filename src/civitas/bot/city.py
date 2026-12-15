@@ -8,15 +8,22 @@ import discord
 from discord import app_commands
 
 from civitas.app.city import CityError, CityService, Draft, Section
+from civitas.app.districts import DistrictError
 from civitas.app.treasury import TreasuryService
-from civitas.domain.treasury import ContractStatus, Project
+from civitas.domain.treasury import ContractStatus
 
+from .capsules import add_capsules
+from .chronicle import add_chronicle
 from .controls import Actions, Field, Form
+from .districts import add_district_commands
+from .festivals import add_calendar
+from .lighting import lighting
 from .localization import command_description, language_for_locale, message
 from .press_art import front_page
 from .responses import send_private_lines as reply
 from .treasury import _treasury_response
-from .waterfront import stages, waterfront
+from .waterfront import DISTRICTS, district_of, district_stages, waterfront
+from .weather import forecast, scenery
 
 PRIMARY = discord.ButtonStyle.primary
 
@@ -53,6 +60,8 @@ def add_city_commands(tree, *, guild_scope, service: CityService, treasury: Trea
                 yield
             except CityError as error:
                 await reply(click, message(click.locale, "city."+str(error)), view=links(click))
+            except DistrictError as error:
+                await reply(click, message(click.locale, "district."+str(error)), view=links(click))
 
     def links(click):
         view = Actions(click)
@@ -65,18 +74,23 @@ def add_city_commands(tree, *, guild_scope, service: CityService, treasury: Trea
 
     @group.command(name="projects", description=command_description("city.projects"))
     async def projects(interaction: discord.Interaction):
+        await board(interaction, "water")
+
+    async def board(interaction, district):
         async with respond(interaction):
             loc = interaction.locale
             city = await service.city(interaction.guild_id, interaction.user.id)
-            state = stages(city.sites)
-            rows = [message(loc, "city.progress", done=str(state.count("paid")))]
+            state = district_stages(((s.project, s.status) for s in city.sites), district)
+            title = message(loc, "city."+district)
+            scene = await scenery(interaction)
+            rows = [title, forecast(loc, scene)+"\n"+message(loc, "city.progress", done=str(state.count("paid")))]
             view = Actions(interaction)
 
             async def choose(click, index):
-                await detail(click, tuple(Project)[index])
+                await detail(click, DISTRICTS[district][index])
 
             options = []
-            for i, key in enumerate(Project):
+            for i, key in enumerate(DISTRICTS[district]):
                 label = project_name(loc, key) + " · " + message(loc, "city."+state[i])
                 options.append((i, label))
                 rows.append(label)
@@ -90,10 +104,21 @@ def add_city_commands(tree, *, guild_scope, service: CityService, treasury: Trea
 
                 view.button("city.budget", approve)
                 view.button("ui.budget", budget.get_command("budget").callback)
+            view.button("ui.towers", towers.callback, style=PRIMARY)
+            view.button("ui.history_lane", history.callback, style=PRIMARY)
             view.button("ui.paper", paper.callback)
-            view.button("ui.refresh", projects.callback)
-            await reply(interaction, *rows, title=message(loc, "city.water"), view=view, image_hint=rows[0],
-                        draw = partial(waterfront, language_for_locale(loc), state))
+            if not city.senator or not budget:
+                view.button("ui.refresh", partial(board, district=district))
+            for other in DISTRICTS:
+                if other != district:
+                    view.button("city."+other, partial(board, district=other), row=3, style=PRIMARY)
+            view.button("ui.chronicle", chronicle.callback, row=3)
+            view.button("ui.gallery", gallery.callback, row=4)
+            view.button("ui.capsules", capsules.callback, row=4)
+            view.button("ui.calendar", calendar.callback, row=4)
+            await reply(interaction, *rows, title=title, view=view, image_hint=rows[1],
+                        draw=partial(waterfront, language_for_locale(loc), state, district, lighting(interaction),
+                                     scene=scene))
 
     async def detail(click, key):
         async with respond(click):
@@ -120,7 +145,7 @@ def add_city_commands(tree, *, guild_scope, service: CityService, treasury: Trea
                 if city.president and treasury:
                     view.button("city.propose", partial(contractor, key=key), style=PRIMARY)
             view.button("city.write", partial(compose, project=key))
-            view.button("ui.projects", projects.callback)
+            view.button("ui.projects", partial(board, district=district_of(key)))
             view.button("ui.paper", paper.callback)
             await reply(click, *rows, view=view)
 
@@ -240,3 +265,8 @@ def add_city_commands(tree, *, guild_scope, service: CityService, treasury: Trea
                 await reply(submission, message(loc, "paper.preview"), *_copy(draft, loc), view=view)
 
         await click.response.send_modal(Form(click, message(click.locale, "paper."+section.value), fields, preview))
+
+    towers, history = add_district_commands(group, service, respond, projects, tree.get_command("company", guild=guild_scope))
+    capsules = add_capsules(group, service, respond, projects)
+    calendar = add_calendar(group, service, respond, projects)
+    chronicle, gallery = add_chronicle(group, service, respond, projects, capsules)

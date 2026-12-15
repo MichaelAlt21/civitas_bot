@@ -1,4 +1,5 @@
 from dataclasses import replace
+from io import BytesIO
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -6,9 +7,13 @@ from unittest.mock import AsyncMock, Mock
 import discord
 import pytest
 from discord import app_commands
+from PIL import Image
+from test_interactive_paths import button, view
 
 from civitas.app.assets import ASSET_PAGE_SIZE, AssetError, AssetErrorReason, AssetService
 from civitas.bot.assets import add_asset_commands
+from civitas.bot.property_art import property_card
+from civitas.bot.property_library import PROPERTIES, localized
 from civitas.bot.localization import CommandTranslator, message, transaction_label
 from civitas.domain.assets import (
     Asset, AssetKind, AssetPurchase, AssetQuote, AssetResale, AssetResaleQuote, AssetResaleStatus, AssetStatus,
@@ -68,7 +73,9 @@ def interaction(*, actor=BUYER_ID, locale=discord.Locale.russian, guild_id=GUILD
         locale=locale,
         guild_id=guild_id,
         user=SimpleNamespace(id=actor),
-        response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock(), is_done=Mock(return_value=True)),
+        response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock(), send_modal=AsyncMock(),
+                                 is_done=Mock(return_value=True)),
+        created_at=NOW,
         followup=SimpleNamespace(send=AsyncMock()),
         edit_original_response=AsyncMock(return_value=SimpleNamespace(edit=AsyncMock())),
     )
@@ -81,6 +88,93 @@ def private_reply(command):
     assert reply.kwargs["suppress_embeds"] is True
     assert reply.kwargs["allowed_mentions"].to_dict() == {"parse": []}
     return reply.args[0]
+
+
+async def select_item(panel, request, identifier):
+    picker = next(c for c in panel.children if isinstance(c, discord.ui.Select))
+    assert await panel.interaction_check(request)
+    picker._values = [str(identifier)]
+    await picker.callback(request)
+
+
+def test_template_copy_fits_both_languages_and_custom_text_survives():
+    for item in PROPERTIES:
+        assert len(item.name) <= 80 and len(item.purpose) <= 300
+        asset = replace(ASSET, kind=item.kind, name=item.name, purpose=item.purpose)
+        for locale in (discord.Locale.russian, discord.Locale.american_english):
+            shown = localized(asset, locale)
+            assert (shown.name, shown.purpose) == item.copy(locale)
+            assert localized(replace(asset, purpose="Custom"), locale).purpose == "Custom"
+    for kind in AssetKind:
+        png = property_card(discord.Locale.russian, kind, 3, "Домик смотрителя", "150 ₵")
+        assert Image.open(BytesIO(png)).size == (1080, 246)
+
+
+@pytest.mark.asyncio
+async def test_operator_selects_price_then_confirms_bilingual_entry(asset_commands):
+    service, _, group = asset_commands
+    service.catalog.return_value = ()
+    service.can_issue.return_value = True
+    service.issue_asset.return_value = ASSET
+    empty, library, selected, preview, commit = (interaction(actor=ISSUER_ID) for _ in range(5))
+    await group.get_command("catalog").callback(empty)
+    await button(view(empty), "Шаблоны имущества").callback(library)
+    await select_item(view(library), selected, 0)
+    form = selected.response.send_modal.await_args.args[0]
+    assert await form.interaction_check(preview)
+    for field, value in zip(form.children, ("175", "Публикация"), strict=True):
+        field.component._value = value
+    await form.on_submit(preview)
+    service.issue_asset.assert_not_awaited()
+    request = preview.edit_original_response.await_args.kwargs
+    assert PROPERTIES[0].ru in request["content"] and "175 CP" in request["content"]
+    assert not await request["view"].interaction_check(interaction())
+    await request["view"].confirm.callback(commit)
+    args = service.issue_asset.await_args.kwargs
+    assert args["price"] == 175 and args["purpose"] == PROPERTIES[0].purpose
+    assert args["name"] == PROPERTIES[0].name and args["reason"] == "Публикация"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("multiple", [True, False])
+async def test_company_purchase_uses_picker_and_original_quote(asset_commands, multiple):
+    service, _, group = asset_commands
+    item = PROPERTIES[4]
+    asset = replace(ASSET, name=item.name, purpose=item.purpose)
+    service.buyer_companies.return_value = (COMPANY, replace(COMPANY, id=41)) if multiple else (COMPANY,)
+    service.asset_info.return_value = asset
+    service.quote_asset.return_value = AssetQuote(asset, COMPANY)
+    service.buy_asset.return_value = replace(RECEIPT, buyer_company_id=COMPANY.id)
+    detail, choice, preview, commit = (interaction() for _ in range(4))
+    await group.get_command("catalog").callback(detail, ASSET.id)
+    assert item.ru in private_reply(detail)
+    await button(view(detail), "Купить на фирму").callback(choice if multiple else preview)
+    if multiple:
+        await select_item(view(choice), preview, COMPANY.id)
+    service.quote_asset.assert_awaited_once_with(GUILD_ID, BUYER_ID, ASSET.id, buyer_company_id=COMPANY.id)
+    service.buy_asset.assert_not_awaited()
+    prompt = preview.edit_original_response.await_args.kwargs
+    assert COMPANY.name in prompt["content"] and item.en not in prompt["content"]
+    await prompt["view"].confirm.callback(commit)
+    assert service.buy_asset.await_args.args[2] is service.quote_asset.return_value
+
+
+@pytest.mark.asyncio
+async def test_mixed_holdings_never_offer_personal_resale_for_company_property(resale_commands):
+    service, _, group = resale_commands
+    owned, company, personal = interaction(), interaction(), interaction()
+    personal.user.display_name = "Buyer"
+    service.list_owned_assets.return_value = (
+        replace(ASSET, owner_company_id=COMPANY.id), replace(ASSET, id=11, owner_citizen_id=3),
+    )
+    await group.get_command("mine").callback(owned, page=2)
+    await select_item(view(owned), company, ASSET.id)
+    assert "Компания № 20" in private_reply(company)
+    assert "Предложить игроку" not in [getattr(c, "label", "") for c in view(company).children]
+    await select_item(view(owned), personal, 11)
+    assert button(view(personal), "Предложить игроку")
+    await button(view(company), "Моё имущество").callback(interaction())
+    service.list_owned_assets.assert_awaited_with(GUILD_ID, BUYER_ID, company_id=None, page=2)
 
 
 @pytest.mark.asyncio
@@ -299,7 +393,7 @@ async def test_offer_lookup_and_listing_are_private_and_scoped_to_actor(resale_c
     service, _, assets = resale_commands
     service.resale_access.side_effect = [(OFFER, OFFER.buyer_citizen_id), AssetError(AssetErrorReason.RESALE_NOT_FOUND)]
     service.list_resale_offers.return_value = tuple(
-        replace(OFFER, id=index) for index in range(1, ASSET_PAGE_SIZE + 1)
+        replace(OFFER, id=index, asset_name=PROPERTIES[0].name) for index in range(1, ASSET_PAGE_SIZE + 1)
     )
     command = assets.get_command("resale")
     buyer = interaction(locale=discord.Locale.american_english)
@@ -316,6 +410,8 @@ async def test_offer_lookup_and_listing_are_private_and_scoped_to_actor(resale_c
     assert "Offer #40 · Asset #10 · 200 CP · Open" in private_reply(buyer)
     assert private_reply(other) == "Предложение перепродажи не найдено."
     service.list_resale_offers.assert_awaited_once_with(GUILD_ID, BUYER_ID, page=2)
+    picker = next(c for c in view(listing).children if isinstance(c, discord.ui.Select))
+    assert PROPERTIES[0].ru in picker.options[0].label
     assert "Следующая страница: `/assets resale page:3`" in private_reply(listing)
 
 

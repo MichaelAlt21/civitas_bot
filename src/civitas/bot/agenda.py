@@ -24,6 +24,8 @@ PANELS = {
 
 # A notification opens a record. Every operation still needs its normal form or confirmation.
 ROUTES = {
+    "monument_consent": ("city history", "monument_id"),
+    "monument_review": ("city history", "monument_id"),
     **{key: ("market order", "order_id") for key in ("deliver", "accept", "order_dispute")},
     **{key: ("work list", "job_id") for key in ("job_dispute", "job_submit", "job_late", "job_accept")},
     "npc_submit": ("jobs list", "task_id"),

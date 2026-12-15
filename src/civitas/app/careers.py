@@ -101,6 +101,26 @@ def weekly_cost(positions):
     return 7 * total
 
 
+def allocation(catalog, terms, release=None):
+    """Price one additional position, optionally transferring a vacant seat."""
+    terms.validate()
+    if terms.slots != 1:
+        raise CareerError("invalid")
+    positions = list(catalog.positions)
+    if any(p.terms.name_ru.casefold() == terms.name_ru.casefold()
+           or p.terms.name_en.casefold() == terms.name_en.casefold() for p in positions):
+        raise CareerError("duplicate")
+    reduced = None
+    if release is not None:
+        old = catalog.find(release)
+        if not old.free:
+            raise CareerError("occupied")
+        reduced = replace(old.terms, slots=old.terms.slots-1)
+        positions[positions.index(old)] = replace(old, terms=reduced)
+    cost = weekly_cost([*positions, Position(0, terms, 0, 0, False)])
+    return cost, reduced
+
+
 class CareerService:
     def __init__(self, unit_of_work, *, guild_id, operators, rules: JobsRules, contract_cap,
                  defaults=DEFAULT_ROSTER, clock=lambda: datetime.now(UTC)):
@@ -167,6 +187,23 @@ class CareerService:
             if cost > self.cap and cost >= weekly_cost(current.positions) and terms.slots:
                 raise CareerError("limit")
             number = await repo.save(guild, number, terms)
+            await repo.event(guild, user_id, "configure", {"id": number, **asdict(terms)})
+
+    async def allocate(self, guild_id, user_id, revision, terms, release=None):
+        if not self.manager(guild_id, user_id):
+            raise CareerError("denied")
+        async with self._uow() as repo:
+            guild = await repo.ensure_guild(guild_id)
+            catalog = await repo.catalog(guild, None, self.cap)
+            if catalog.revision != revision:
+                raise CareerError("stale")
+            cost, reduced = allocation(catalog, terms, release)
+            if cost > self.cap:
+                raise CareerError("limit")
+            if reduced:
+                await repo.save(guild, release, reduced)
+                await repo.event(guild, user_id, "configure", {"id": release, **asdict(reduced)})
+            number = await repo.save(guild, None, terms)
             await repo.event(guild, user_id, "configure", {"id": number, **asdict(terms)})
 
     async def hire(self, guild_id, user_id, position: Position, revision, request_key):

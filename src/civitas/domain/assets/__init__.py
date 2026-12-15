@@ -1,6 +1,6 @@
 """Unique assets, primary purchases and personal resale offers."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 
@@ -77,6 +77,8 @@ class AssetResale:
     status: AssetResaleStatus
     transaction_id: int | None = None
     closed_at: datetime | None = None
+    # A catalogue label for readers, never part of the financial terms.
+    asset_name: str | None = field(default=None, compare=False)
 
     @property
     def tax(self) -> int:

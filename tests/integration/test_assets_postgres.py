@@ -190,6 +190,8 @@ async def test_owned_company_can_buy_and_company_title_is_separate(pg_engine: As
     company = await market.register_company(
         GUILD, BUYER, name="Civitas Studio", activity="Design", idempotency_key="company",
     )
+    assert await assets.buyer_companies(GUILD, BUYER) == (company,)
+    assert await assets.buyer_companies(GUILD, OTHER) == ()
     offer = await market.publish_offer(
         GUILD, BUYER, company_id=company.id, title="Poster", terms="Two sketches",
         price=200, delivery_hours=24, idempotency_key="offer",
@@ -302,6 +304,8 @@ async def test_directed_resale_is_atomic_private_and_replayable_across_rate_chan
     offer = await assets.create_resale_offer(GUILD, BUYER, **listing)
     assert await assets.create_resale_offer(GUILD, BUYER, **listing) == offer
     assert await assets.list_resale_offers(GUILD, BUYER) == (offer,)
+    assert (await assets.list_resale_offers(GUILD, BUYER))[0].asset_name == issued.name
+    assert (await assets.get_resale_offer(GUILD, OTHER, offer.id)).asset_name == issued.name
     assert await assets.list_resale_offers(GUILD, OTHER) == (offer,)
     assert await assets.list_resale_offers(GUILD, STAFF) == ()
     preview = await assets.quote_resale(GUILD, OTHER, offer.id)

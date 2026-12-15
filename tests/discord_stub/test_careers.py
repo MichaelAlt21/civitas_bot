@@ -8,6 +8,7 @@ from discord import app_commands
 from PIL import Image
 
 from civitas.app.careers import DEFAULT_ROSTER, CareerService, Catalog, Employment, Position, Terms
+from civitas.app.career_library import PROFESSIONS
 from civitas.app.government import Ballot, GovernmentService
 from civitas.app.jobs import JobService
 from civitas.bot.careers import add_careers
@@ -61,6 +62,58 @@ async def test_from_empty_tasks_to_paid_hire_with_explicit_confirmation(commands
     service.hire.assert_awaited_once_with(GUILD.id, USER, POSITIONS[-1], 1, str(hired.id))
     assert button(view(hired), "Уволиться")
     assert "ИТ-специалист" in hired.followup.send.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_filters_use_personal_price_and_skip_filled_positions(commands):
+    service, jobs = commands
+    first, filtered = click(), click()
+    service.catalog.return_value = replace(CATALOG, positions=(
+        replace(POSITIONS[0], occupied=2), POSITIONS[1], replace(POSITIONS[2], qualified=True), *POSITIONS[3:],
+    ))
+    await jobs.get_command("careers").callback(first)
+    await button(view(first), "Без вложений").callback(filtered)
+    picker = next(c for c in view(filtered).children if isinstance(c, discord.ui.Select))
+    assert [o.value for o in picker.options] == ["2", "3"]
+    detail = await pick(view(first), 6)
+    text = detail.followup.send.await_args.args[0]
+    assert "окупаемости подготовки · 13" in text and PROFESSIONS[5].idea_ru in text
+
+
+@pytest.mark.asyncio
+async def test_template_preview_transfers_only_affordable_vacancies(commands):
+    service, jobs = commands
+    service.manager.return_value = True
+    board, admin, library = click(), click(), click()
+    await jobs.get_command("careers").callback(board)
+    await button(view(board), "Управление вакансиями").callback(admin)
+    await button(view(admin), "Библиотека профессий").callback(library)
+    preview = await pick(view(library), len(PROFESSIONS)-1)
+    options = next(c.options for c in view(preview).children if isinstance(c, discord.ui.Select))
+    assert [o.value for o in options] == ["5", "6"]
+    selected = await pick(view(preview), 6)
+    apply = click()
+    await button(view(selected), "Открыть одно место").callback(apply)
+    prompt = apply.response.send_message.await_args
+    assert "Астроном" in prompt.args[0] and "ИТ-специалист" in prompt.args[0]
+    service.allocate.assert_not_awaited()
+    await button(prompt.kwargs["view"], "Подтвердить").callback(click())
+    service.allocate.assert_awaited_once_with(GUILD.id, USER, 1, PROFESSIONS[-1].terms, 6)
+
+
+@pytest.mark.asyncio
+async def test_current_job_shows_actual_rate_and_keeps_resignation_off_other_offers(commands):
+    service, jobs = commands
+    service.catalog.return_value = replace(CATALOG, current=Employment(44, 6, 8, NOW, 0))
+    board = click()
+    await jobs.get_command("careers").callback(board)
+    other = await pick(view(board), 1)
+    assert not any(getattr(c, "label", "") == "Уволиться" for c in view(other).children)
+    current = click()
+    await button(view(other), "Моя работа").callback(current)
+    text = current.followup.send.await_args.args[0]
+    assert "8 ₵" in text and "9 ₵" not in text
+    assert button(view(current), "Уволиться")
 
 
 @pytest.mark.asyncio

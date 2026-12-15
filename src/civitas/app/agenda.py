@@ -11,6 +11,7 @@ from civitas.domain.government import Election, ElectionStatus, OfficeKind, Offi
 
 from .admin_operators import AdminOperatorPolicy
 from .city import Site
+from .districts import DistrictRules, DistrictView
 from .citizens import AccessDeniedReason, CitizenshipAccessError, is_discord_id
 from .court import CourtNomination
 from .prosecutor import ProsecutorMotion
@@ -57,9 +58,11 @@ class Agenda:
     voting: tuple[tuple[OfficeKind, datetime], ...] = ()
     mandates: tuple[Mandate, ...] = ()
     sites: tuple[Site, ...] = ()
+    districts: DistrictView = DistrictView()
 
 
 class AgendaRepository(Protocol):
+    async def districts(self, actor: Citizen, senator: bool, rules: DistrictRules) -> tuple[DistrictView, list]: ...
     async def public_sites(self, guild_id: int) -> tuple[Site, ...]: ...
     async def is_allowed(self, guild_id: int, user_id: int) -> bool: ...
     async def get_profile(self, guild_id: int, user_id: int) -> Citizen | None: ...
@@ -80,6 +83,7 @@ class AgendaService:
         self, unit_of_work: Callable[[], AbstractAsyncContextManager[AgendaRepository]], *, guild_id: int,
         commissioners: frozenset[int], reviewers: frozenset[int], arbiters: frozenset[int],
         operators: frozenset[int], government_enabled: bool, clock: Callable[[], datetime] = lambda: datetime.now(UTC),
+        district_rules: DistrictRules = DistrictRules(),
     ) -> None:
         self._uow = unit_of_work
         self._guild_id = guild_id
@@ -88,6 +92,7 @@ class AgendaService:
         self._arbiters = arbiters
         self._operators = AdminOperatorPolicy(discord_guild_id=guild_id, operator_user_ids=operators)
         self._government = government_enabled
+        self._district_rules = district_rules
         self._clock = clock
 
     async def load(self, guild_id: int | None, user_id: int) -> Agenda:
@@ -141,6 +146,8 @@ class AgendaService:
                         items.append(Notice("election", vote.id, closes) if active else Notice("protocol", vote.id))
                 items.extend(await repo.court_notices(actor, offices))
             items.extend(await repo.assignments(actor, now, offices))
+            districts, pending = await repo.districts(actor, "senator" in offices, self._district_rules)
+            items.extend(Notice(kind, number) for kind, number in pending)
             items.sort(key=lambda n: (n.at is None, n.at or now, n.kind, n.reference))
             return Agenda(True, tuple(sorted(offices)), tuple(items), diagnostics, tuple(voting), tuple(mandates),
-                          await repo.public_sites(actor.guild_id))
+                          await repo.public_sites(actor.guild_id), districts)

@@ -96,7 +96,8 @@ class StateContractRow(Base):
         ),
         Index("ix_state_contracts_budget_status", "budget_period_id", "status"),
         Index("ix_state_contracts_recipient", "guild_id", "recipient_citizen_id"),
-        CheckConstraint("project IN ('park','theatre','observatory')", name="state_contracts_project_check"),
+        CheckConstraint("project IN ('park','theatre','observatory','lighthouse','marina','terminal',"
+                        "'museum','library','gallery')", name="state_contracts_project_check"),
         Index("uq_city_project", "guild_id", "project", unique=True,
               postgresql_where=text("project IS NOT NULL AND status <> 'CANCELLED'")),
     )

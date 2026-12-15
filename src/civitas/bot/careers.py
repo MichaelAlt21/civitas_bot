@@ -9,13 +9,14 @@ from functools import partial
 import discord
 from discord import app_commands
 
-from civitas.app.careers import CareerError, CareerService, Terms, weekly_cost
+from civitas.app.career_library import PROFESSIONS, match
+from civitas.app.careers import CareerError, CareerService, Terms, allocation, weekly_cost
 from civitas.app.jobs import JobError
 from civitas.domain.ledger import LedgerError
 
 from .controls import Actions, Field, Form
 from .job_art import profession, vacancies
-from .localization import command_description, message
+from .localization import command_description, language_for_locale, message
 from .responses import send_private_lines as reply
 
 PAGE_SIZE = 6
@@ -72,11 +73,64 @@ def add_careers(jobs: app_commands.Group, service: CareerService, symbol: str):
 
         view.button(key, open_form, style=discord.ButtonStyle.primary)
 
-    async def show(click, number=None, *, admin=False, page=1):
+    async def presets(click, index=None, *, release=None, page=1):
         async with respond(click):
-            await render(click, number, admin=admin, page=page)
+            loc = click.locale
+            catalog = await service.catalog(click.guild_id, click.user.id, admin=True)
+            ru = language_for_locale(loc) == "ru"
+            view = Actions(click)
+            view.button("career.admin", partial(show, admin=True))
+            if index is None:
+                options = []
+                for i, entry in enumerate(PROFESSIONS):
+                    t = entry.terms
+                    if any(p.terms.name_ru.casefold() == t.name_ru.casefold() or
+                           p.terms.name_en.casefold() == t.name_en.casefold() for p in catalog.positions):
+                        continue
+                    options.append((i, f"{t.name_ru if ru else t.name_en} · {7*t.daily} {symbol}"))
+                view.select("career.presets", options, presets)
+                await reply(click, message(loc, "career.library" if options else "career.used"), view=view)
+                return
 
-    async def render(click, number=None, *, admin=False, page=1):
+            entry = PROFESSIONS[index]
+            terms = replace(entry.terms, slots=1)
+            name = terms.name_ru if ru else terms.name_en
+            total, _ = allocation(catalog, terms, release)
+            lines = [f"**{name}**", entry.idea_ru if ru else entry.idea_en,
+                     message(loc, "career.summary", free="1", slots="1", rate=str(terms.daily),
+                             fee=str(terms.training+terms.gear), unit=symbol),
+                     message(loc, "career.fee", training=str(terms.training), gear=str(terms.gear), unit=symbol),
+                     message(loc, "career.plan", old=str(weekly_cost(catalog.positions)), cost=str(total),
+                             cap=str(catalog.cap), unit=symbol)]
+            view.button("career.presets", presets)
+            if release is not None:
+                source = discord.utils.escape_markdown(profession(loc, catalog.find(release)))
+                lines.append(message(loc, "career.replace", name=source))
+            if total <= catalog.cap:
+                async def confirm(choice):
+                    async with respond(choice):
+                        await service.allocate(choice.guild_id, choice.user.id, catalog.revision, terms, release)
+                        await render(choice, admin=True, notice=message(choice.locale, "career.opened", name=name))
+
+                view.confirm("career.activate", "\n".join(lines), confirm)
+            else:
+                options = [p for p in catalog.positions
+                           if p.free and allocation(catalog, terms, p.id)[0] <= catalog.cap]
+                lines.append(message(loc, "career.transfer" if options else "career.no_source"))
+                sources = options[(page-1)*25:page*25]
+
+                async def transfer(selection, number):
+                    await presets(selection, index, release=number)
+
+                view.select("career.release", [(p.id, profession(loc, p)) for p in sources], transfer)
+                view.pages(partial(presets, index=index), page, len(options) > page*25)
+            await reply(click, *lines, view=view)
+
+    async def show(click, number=None, *, admin=False, page=1, mode="all"):
+        async with respond(click):
+            await render(click, number, admin=admin, page=page, mode=mode)
+
+    async def render(click, number=None, *, admin=False, page=1, mode="all", notice=None):
         loc = click.locale
         manager = service.manager(click.guild_id, click.user.id)
         try:
@@ -100,6 +154,8 @@ def add_careers(jobs: app_commands.Group, service: CareerService, symbol: str):
         current = catalog.current
         header = [label("fund", cost=str(weekly_cost(catalog.positions)), cap=str(catalog.cap))
                   if admin else label("rules")]
+        if notice:
+            header.insert(0, notice)
         if current:
             name = discord.utils.escape_markdown(profession(loc, catalog.find(current.career_id)))
             header.append(label("current", name=name, rate=str(current.daily),
@@ -108,16 +164,31 @@ def add_careers(jobs: app_commands.Group, service: CareerService, symbol: str):
             async def quit_job(confirm):
                 async with respond(confirm):
                     await service.quit(confirm.guild_id, confirm.user.id, current.id)
-                    await render(confirm)
+                    await render(confirm, notice=message(confirm.locale, "career.resigned"))
 
-            view.confirm("career.quit", label("quit_prompt", name=name), quit_job)
+            if number is None or number == current.career_id:
+                view.confirm("career.quit", label("quit_prompt", name=name), quit_job)
+            else:
+                view.button("career.my_job", partial(show, number=current.career_id))
 
         if number is not None:
             p = catalog.find(number)
             t = p.terms
             name = discord.utils.escape_markdown(profession(loc, p))
+            if current and current.career_id == p.id:
+                if entry := match(t):
+                    idea = entry.idea_ru if language_for_locale(loc) == "ru" else entry.idea_en
+                    header.append(label("idea", idea=idea))
+                view.button("ui.careers", partial(show, page=page, mode=mode))
+                await reply(click, *header, title=label("my_job"), view=view)
+                return
             lines = [f"**{name}** · {summary(p)}",
                      label("paid") if p.qualified else label("fee", training=str(t.training), gear=str(t.gear))]
+            if p.price:
+                lines.append(label("recover", n=str((p.price+t.daily-1)//t.daily)))
+            if entry := match(t):
+                idea = entry.idea_ru if language_for_locale(loc) == "ru" else entry.idea_en
+                lines.append(label("idea", idea=idea))
             if admin:
                 lines.append(label("occupied_count", n=str(p.occupied)))
                 edit_button(view, catalog, p)
@@ -133,23 +204,37 @@ def add_careers(jobs: app_commands.Group, service: CareerService, symbol: str):
                 async def hire(confirm):
                     async with respond(confirm):
                         await service.hire(confirm.guild_id, confirm.user.id, p, catalog.revision, str(confirm.id))
-                        await render(confirm)
+                        await render(confirm, notice=message(confirm.locale, "career.hired"))
 
-                view.confirm("career.hire", label("prompt", name=name, rate=str(t.daily), fee=str(p.price)), hire)
+                prompt = label("prompt" if p.price else "free_prompt", name=name, rate=str(t.daily), fee=str(p.price))
+                view.confirm("career.hire", prompt, hire)
             elif not p.free:
                 lines.append(label("full"))
-            view.button("career.admin" if admin else "ui.careers", partial(show, admin=admin, page=page))
+            elif current:
+                lines.append(label("switch"))
+            view.button("career.admin" if admin else "ui.careers", partial(show, admin=admin, page=page, mode=mode))
             await reply(click, *lines, *header, title=title, view=view)
             return
 
         positions = [p for p in catalog.positions if admin or p.terms.slots]
+        if not admin:
+            positions.sort(key=lambda p: not p.free)
+            if mode != "all":
+                positions = [p for p in positions if p.free and (mode == "available" or not p.price)]
+                header.append(message(loc, "career."+mode))
+            for key in ("available", "free_entry", "all"):
+                if key != mode:
+                    view.button("career."+key, partial(show, mode=key), row=3)
+            if current:
+                view.button("career.my_job", partial(show, number=current.career_id), row=3)
         page = min(page, max(1, (len(positions)+PAGE_SIZE-1)//PAGE_SIZE))
         rows = tuple(positions[(page-1)*PAGE_SIZE:page*PAGE_SIZE])
         view.select("career.select", ((p.id, profession(loc, p)) for p in rows),
-                    partial(show, admin=admin, page=page), descriptions={p.id: summary(p) for p in rows})
-        view.pages(partial(show, admin=admin), page, page*PAGE_SIZE < len(positions))
+                    partial(show, admin=admin, page=page, mode=mode), descriptions={p.id: summary(p) for p in rows})
+        view.pages(partial(show, admin=admin, mode=mode), page, page*PAGE_SIZE < len(positions))
         if admin:
             edit_button(view, catalog)
+            view.button("career.presets", presets)
             view.button("ui.careers", board.callback)
         else:
             if manager:
@@ -158,7 +243,7 @@ def add_careers(jobs: app_commands.Group, service: CareerService, symbol: str):
                 view.button("ui.jobs", tasks.callback)
         lines = [f"**{discord.utils.escape_markdown(profession(loc, p))}** · {summary(p)}" for p in rows]
         if not lines:
-            lines.append(label("empty"))
+            lines.append(label("empty" if mode == "all" else "filtered_empty"))
         await reply(click, *header, *lines, title=title, view=view, color=0x53BBA2,
                     draw=partial(vacancies, loc, rows, symbol, page) if rows else None,
                     image_hint="\n".join(header) if rows else None)

@@ -5,24 +5,42 @@ from io import BytesIO
 from math import cos, pi, sin
 from random import Random
 
-from PIL import Image, ImageOps
+from PIL import Image
 
-from civitas.domain.treasury import ContractStatus, Project
+from civitas.domain.treasury import Project
+from civitas.app.seasons import Conditions
+from .festival_art import air, garland, precipitation
 
 from .city_art import BRONZE, CREAM, GOLD, INK, MINT, SLATE, TEAL, _trees
 from .graphics import WIDTH, _Print
-from .illustration import PAPER, SCALE, Canvas
+from .illustration import PAPER
+from .lighting import heavens, illuminate, lampposts, sky
+from .landmarks import gallery, library, lighthouse, marina, museum, sea, terminal
 from .localization import message
 
 ROSE = "#E06952"
 WINE = "#912F41"
 BLUE = "#5495BC"
 LIGHT = "#ADDEDC"
+DISTRICTS = {
+    "water": (Project.PARK, Project.THEATRE, Project.OBSERVATORY),
+    "port": (Project.LIGHTHOUSE, Project.MARINA, Project.TERMINAL),
+    "culture": (Project.MUSEUM, Project.LIBRARY, Project.GALLERY),
+}
+
+
+def district_of(project):
+    return next(key for key, projects in DISTRICTS.items() if project in projects)
+
+
+def district_stages(projects, district):
+    values = {key: status.value.lower() for key, status in projects}
+    return tuple(values.get(key, "empty") for key in DISTRICTS[district])
 
 
 def stages(sites):
-    by_key = {s.project: s.status.value.lower() for s in sites}
-    return tuple(by_key.get(key, "empty") for key in Project)
+    projects = tuple((s.project, s.status) for s in sites)
+    return tuple(stage for key in DISTRICTS for stage in district_stages(projects, key))
 
 
 def _park(p, x):
@@ -144,35 +162,74 @@ def _works(p, x, stage):
     p.box(GOLD, x+37, 89, 52, 8)
 
 
-@lru_cache(maxsize=24)
-def waterfront(locale, state):
-    ramp = Image.linear_gradient("L").resize((WIDTH*SCALE, 286*SCALE))
-    p = Canvas(ImageOps.colorize(ramp, "#142444", "#C76557", mid="#5B537B", midpoint=101, whitepoint=175))
+@lru_cache(maxsize=36)
+def waterfront(locale, state, district="water", phase="evening", *, celestial=True, scene=Conditions()):
+    top, horizon, mid, buildings = {
+        "water": ("#142444", "#C76557", "#5B537B", (_park, _theatre, _observatory)),
+        "port": ("#073451", "#FFB977", "#247D90", (lighthouse, marina, terminal)),
+        "culture": ("#251A43", "#FF896B", "#8A4972", (museum, library, gallery)),
+    }[district]
+    p = sky(286, 194, phase, sunset=(top, mid, horizon))
     rng = Random(771)
-    for _ in range(110):
-        p.star(rng.randint(18, 1062), rng.randint(12, 140), rng.choice((1, 2, 3, 5)), CREAM)
-    p.oval(CREAM, 711, 54, 24, 24)
-    p.oval("#363B5F", 720, 47, 22, 22)
+    if phase == "evening":
+        for _ in range(110):
+            p.star(rng.randint(18, 1062), rng.randint(12, 140), rng.choice((1, 2, 3, 5)), CREAM)
+        if celestial:
+            p.oval(CREAM, 711, 54, 24, 24)
+    else:
+        heavens(p, phase, 711, 87 if phase == "morning" else 49, 25, celestial=celestial)
+    air(p, scene, phase, fireworks=celestial)
     for x in range(0, 1080, 21):
         h = rng.randint(26, 87)
         p.box(SLATE, x, 194-h, 21, h)
         for y in range(202-h, 179, 11):
-            p.box(BRONZE, x+6, y, 4, 4)
+            p.box(GOLD if phase == "night" and (x+y)%3 else BRONZE, x+6, y, 4, 4)
     p.box(INK, 0, 190, WIDTH, 100)
-    for x in (62, 322, 411, 670, 755, 1015):
-        _trees(p, x, 192, 72)
-    for i, (stage, build) in enumerate(zip(state, (_park, _theatre, _observatory), strict=True)):
+    if district == "port":
+        sea(p, rng)
+    else:
+        for x in (62, 322, 411, 670, 755, 1015):
+            _trees(p, x, 192, 72)
+    for i, (stage, build) in enumerate(zip(state, buildings, strict=True)):
         x = 196+i*344
         if stage in ("paid", "submitted"):
-            build(p, x)
-        if stage != "paid":
+            if build is lighthouse:
+                build(p, x, lit=phase in ("evening", "night"))
+            else:
+                build(p, x)
+        if stage != "paid" and not (district == "port" and stage == "empty"):
             _works(p, x, stage)
+    if phase in ("evening", "night") and district != "port":
+        lampposts(p, (45, 350, 391, 689, 731, 1035), 193)
+    if scene.holidays:
+        for x in (24, 368, 712):
+            garland(p, x, x+344, 157, 17, lit=phase in ("evening", "night"))
     p.box(INK, 0, 196, WIDTH, 90)
     p.line(GOLD, (0, 196), (1080, 196), width=2)
     sheet = _Print(p.image.resize((WIDTH, 286), Image.Resampling.LANCZOS))
-    for i, (project, stage) in enumerate(zip(Project, state, strict=True)):
+    illuminate(sheet.image, phase, 196)
+    precipitation(sheet.image, scene, phase, 196)
+    for i, (project, stage) in enumerate(zip(DISTRICTS[district], state, strict=True)):
         x = 196+344*i
         sheet.text(x, 222, message(locale, "city."+project.value), 29, PAPER, style="serif", anchor="mm", width=316)
         sheet.text(x, 258, message(locale, "city."+stage).upper(), 19,
                    MINT if stage == "paid" else GOLD, style="bold", anchor="mm", width=318)
     return sheet.png()
+
+
+def overview(locale, state, phase="evening", scene=Conditions()):
+    """Keep the menu compact even with all nine sites under construction."""
+    rows = [(key, state[i*3:i*3+3]) for i, key in enumerate(DISTRICTS)]
+    active = [(key, values) for key, values in rows if any(v != "empty" for v in values)]
+    if len(active) == 1:
+        key, values = active[0]
+        return Image.open(BytesIO(waterfront(locale, values, key, phase, celestial=False, scene=scene)))
+    sheet = _Print(Image.new("RGB", (WIDTH, 136), INK))
+    for i, (key, values) in enumerate(rows):
+        strip = Image.open(BytesIO(waterfront(locale, values, key, phase, celestial=False, scene=scene)))
+        strip = strip.crop((0, 0, WIDTH, 196))
+        sheet.image.paste(strip.resize((360, 66), Image.Resampling.LANCZOS), (i*360, 0))
+        title = message(locale, "city."+key)
+        sheet.text(i*360+180, 99, f"{title}  ·  {values.count('paid')}/3", 24, PAPER,
+                   style="serif", anchor="mm", width=314)
+    return sheet.image

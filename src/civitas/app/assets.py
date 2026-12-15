@@ -184,6 +184,15 @@ class AssetService:
     def resale_enabled(self) -> bool:
         return self._resale_tax_bp is not None
 
+    def can_issue(self, guild_id, user_id):
+        return guild_id == self._guild_id and user_id in self._staff_user_ids
+
+    async def buyer_companies(self, guild_id, user_id):
+        await self._authorize(guild_id, user_id)
+        async with self._unit_of_work() as repository:
+            citizen = await self._citizen(repository, user_id)
+            return await repository.list_owned_companies(citizen.guild_id, citizen.id)
+
     async def issue_asset(
         self,
         guild_id: int | None,
@@ -197,7 +206,7 @@ class AssetService:
         idempotency_key: str,
     ) -> Asset:
         await self._authorize(guild_id, user_id)
-        if user_id not in self._staff_user_ids:
+        if not self.can_issue(guild_id, user_id):
             raise AssetError(AssetErrorReason.STAFF_REQUIRED)
         if not isinstance(kind, AssetKind):
             raise AssetError(AssetErrorReason.INVALID_KIND)

@@ -9,6 +9,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
 
 from civitas.app.citizens import is_discord_id
+from civitas.app.city import DEFAULT_CAPSULE_TERMS
+from civitas.app.districts import DistrictRules
 
 
 class ConfigurationError(ValueError):
@@ -85,6 +87,9 @@ class Settings:
     government: GovernmentSettings | None = None
     technical_operator_ids: frozenset[int] = frozenset()
     asset_resale_tax_bp: int | None = None
+    district_rules: DistrictRules = DistrictRules()
+    city_utc_offset: int = 3
+    capsule_terms: tuple[int, ...] = DEFAULT_CAPSULE_TERMS
 
 
 def load_settings(env: Mapping[str, str]) -> Settings:
@@ -141,7 +146,27 @@ def load_settings(env: Mapping[str, str]) -> Settings:
             )
     if treasury is not None and treasury.elected_authority and government is None:
         raise ConfigurationError("Для CIVITAS_ELECTED_TREASURY сначала настройте выборы.")
+    thresholds = env.get("CIVITAS_TOWER_THRESHOLDS", "").strip()
+    try:
+        district_rules = DistrictRules(tuple(map(int, thresholds.split(",")))) if thresholds else DistrictRules()
+    except ValueError:
+        raise ConfigurationError("CIVITAS_TOWER_THRESHOLDS требует три возрастающих положительных числа, например 1,3,6.") from None
+    try:
+        offset = int(env.get("CIVITAS_CITY_UTC_OFFSET", "").strip() or 3)
+        if not -12 <= offset <= 14:
+            raise ValueError
+    except ValueError:
+        raise ConfigurationError("CIVITAS_CITY_UTC_OFFSET требует целое число от -12 до 14.") from None
+    try:
+        choices = env.get("CIVITAS_CAPSULE_TERMS", "").strip()
+        terms = tuple(map(int, choices.split(","))) if choices else DEFAULT_CAPSULE_TERMS
+        if terms != tuple(sorted(set(terms))) or not 1 <= terms[0] <= terms[-1] <= 9:
+            raise ValueError
+    except ValueError:
+        raise ConfigurationError("CIVITAS_CAPSULE_TERMS требует возрастающие числа от 1 до 9.") from None
     return Settings(
+        city_utc_offset=offset, capsule_terms=terms,
+        district_rules=district_rules,
         database_url=database_url,
         discord_token=token,
         guild_id=guild_id,

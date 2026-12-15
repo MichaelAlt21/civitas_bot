@@ -51,8 +51,16 @@ def _to_purchase(row: AssetTransferRow) -> AssetPurchase:
     )
 
 
-def _to_resale(row: AssetResaleRow) -> AssetResale:
+def _named_offers():
+    label = select(AssetRow.name).where(
+        AssetRow.guild_id == AssetResaleRow.guild_id, AssetRow.id == AssetResaleRow.asset_id,
+    ).scalar_subquery()
+    return select(AssetResaleRow, label)
+
+
+def _to_resale(row: AssetResaleRow, name: str | None = None) -> AssetResale:
     return AssetResale(
+        asset_name=name,
         id=row.id,
         guild_id=row.guild_id,
         asset_id=row.asset_id,
@@ -219,11 +227,11 @@ class PostgresAssetRepository(PostgresMarketRepository):
         return tuple(_to_citizen(row) for row in rows)
 
     async def get_resale_offer(self, guild_id: int, offer_id: int, *, lock: bool = False) -> AssetResale | None:
-        statement = select(AssetResaleRow).where(AssetResaleRow.guild_id == guild_id, AssetResaleRow.id == offer_id)
+        statement = _named_offers().where(AssetResaleRow.guild_id == guild_id, AssetResaleRow.id == offer_id)
         if lock:
             statement = statement.with_for_update(key_share=True).execution_options(populate_existing=True)
-        row = await self._session.scalar(statement)
-        return _to_resale(row) if row is not None else None
+        result = (await self._session.execute(statement)).one_or_none()
+        return _to_resale(*result) if result is not None else None
 
     async def get_resale_offer_by_key(self, guild_id: int, key: str) -> AssetResale | None:
         row = await self._session.scalar(
@@ -250,8 +258,8 @@ class PostgresAssetRepository(PostgresMarketRepository):
     async def list_resale_offers(
         self, guild_id: int, citizen_id: int, limit: int, *, offset: int = 0,
     ) -> tuple[AssetResale, ...]:
-        rows = await self._session.scalars(
-            select(AssetResaleRow)
+        rows = await self._session.execute(
+            _named_offers()
             .where(AssetResaleRow.guild_id == guild_id, or_(
                 AssetResaleRow.seller_citizen_id == citizen_id, AssetResaleRow.buyer_citizen_id == citizen_id,
             ))
@@ -259,7 +267,7 @@ class PostgresAssetRepository(PostgresMarketRepository):
             .limit(limit)
             .offset(offset)
         )
-        return tuple(_to_resale(row) for row in rows)
+        return tuple(_to_resale(row, name) for row, name in rows)
 
     async def update_resale_offer(self, offer: AssetResale) -> None:
         await self._session.execute(

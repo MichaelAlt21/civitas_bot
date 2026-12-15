@@ -135,9 +135,11 @@ async def run_bot(settings: Settings) -> None:
                 reviewers=settings.jobs.reviewer_ids if settings.jobs else frozenset(),
                 arbiters=settings.market.arbiter_ids if settings.market else frozenset(),
                 operators=settings.technical_operator_ids, government_enabled=government_settings is not None,
+                district_rules=settings.district_rules,
             ),
             track_membership=settings.track_membership,
         )
+        bot.city_utc_offset = settings.city_utc_offset
         bot.guide_staff = {
             "admin audit": settings.technical_operator_ids,
             "admin maintenance": settings.technical_operator_ids,
@@ -264,7 +266,10 @@ async def run_bot(settings: Settings) -> None:
         city = CityService(
             CityUnitOfWork(engine), guild_id=settings.guild_id, operators=settings.technical_operator_ids,
             elected=bool(treasury_settings and treasury_settings.elected_authority),
+            government_enabled=government_settings is not None,
+            district_rules=settings.district_rules, capsule_terms=settings.capsule_terms,
         )
+        bot.city_calendar = city.calendar
         add_city_commands(bot.tree, guild_scope=bot.guild_scope, service=city, treasury=treasury, symbol=currency_symbol)
         reports = ReportService(
             unit_of_work, guild_id=settings.guild_id, timezone=settings.report_timezone,

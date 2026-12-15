@@ -44,8 +44,9 @@ async def attach_image(embed, draw):
     except (ValueError, OSError, UnicodeError) as exc:
         logger.warning("Card unavailable (%s)", type(exc).__name__)
         return {}
-    embed.set_image(url="attachment://civitas.png")
-    return {"file": discord.File(BytesIO(data), filename="civitas.png", description=embed.title or "Civitas")}
+    name = "civitas.gif" if data.startswith((b"GIF89a", b"GIF87a")) else "civitas.png"
+    embed.set_image(url=f"attachment://{name}")
+    return {"file": discord.File(BytesIO(data), filename=name, description=embed.title or "Civitas")}
 
 
 def _font(style, size):
