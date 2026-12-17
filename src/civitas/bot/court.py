@@ -33,7 +33,9 @@ from civitas.app.court_cases import (
 from civitas.app.law import ActKind
 from civitas.domain.court_sanctions import ARTICLE_MAX_LENGTH, CUSTODY_RANGE, FINE_RANGE, CourtSentence, SanctionTerm
 
-from .controls import Actions, Field, Form
+from .controls import Actions, Field, Form, confirm_action
+from .hearing import hearing_picker, sentence_editor
+from .menu_forms import form_button
 from .graphics import cards_enabled, ruling
 from .portraits import can_attach, portraits
 from .localization import command_description, message
@@ -285,7 +287,7 @@ async def _ruling_artwork(interaction, service, result, symbol, *, case_view=Non
     return partial(ruling, locale, case_id, title, kind, when, rows)
 
 
-def _add_case_commands(court: app_commands.Group, guild_scope: discord.Object,
+def _add_case_commands(tree: app_commands.CommandTree, court: app_commands.Group, guild_scope: discord.Object,
                        service: CourtCaseService, currency_symbol: str) -> None:
     cases = app_commands.Group(name="case", description=command_description("court.case"))
 
@@ -302,6 +304,14 @@ def _add_case_commands(court: app_commands.Group, guild_scope: discord.Object,
         locale = interaction.locale
         details = _decision_details(locale, result, currency_symbol)
         view = links(interaction, case_id)
+        if isinstance(result, AdministrativeDecision) and result.outcome == AdministrativeOutcome.GRANTED:
+            registry = tree.get_command(result.act_kind.value.lower(), guild=guild_scope)
+            if isinstance(registry, app_commands.Group):
+                code = await service.correction_code(interaction.guild_id, interaction.user.id, result)
+                if code:
+                    details.append(message(locale, "court.correct_hint", code=code, id=case_id))
+                    form_button(view, "court.correct", registry.get_command("register"),
+                                code=code, correction_case_id=case_id)
         if (isinstance(result, MeritsDecision) and result.sentence and result.sentence.fine
                 and isinstance(record, CourtCase) and record.respondent_user_id == interaction.user.id):
             view.button("ui.fine_status", partial(fine_status.callback, case_id=case_id))
@@ -343,27 +353,21 @@ def _add_case_commands(court: app_commands.Group, guild_scope: discord.Object,
         view.add_item(users)
         await click.response.send_message(message(click.locale, "ui.respondent"), view=view, ephemeral=True)
 
-    async def decide(click, case_id, reason, article="", fine="", custody="", *, outcome):
+    async def decide(click, case_id, reason, article="", *, outcome, key):
         choice = app_commands.Choice(name=outcome.value, value=outcome.value)
-        if isinstance(outcome, AdministrativeOutcome):
-            await decide_challenge.callback(click, case_id, choice, reason)
+        if outcome is MeritsOutcome.GUILTY:
+            async def commit(request, number, grounds, selected_article, *terms):
+                await decide_merits.callback(request, number, choice, grounds, selected_article, *terms)
+
+            await sentence_editor(click, case_id, reason, article, commit=commit)
             return
-        terms = []
-        for text in (fine, custody):
-            if not text:
-                terms.extend((None, None, None))
-                continue
-            numbers = [part.strip() for part in text.split(",")]
-            if len(numbers) != 3 or not all(n.isascii() and n.isdecimal() for n in numbers):
-                await click.response.send_message(message(click.locale, "ui.invalid_term"), ephemeral=True)
-                return
-            terms.extend(map(int, numbers))
-        await decide_merits.callback(click, case_id, choice, reason, article or None, *terms)
+        callback = decide_challenge if isinstance(outcome, AdministrativeOutcome) else decide_merits
+        prompt = f"**{message(click.locale, key)} · #{case_id}**\n{discord.utils.escape_markdown(reason)}"
+        await confirm_action(click, prompt, partial(callback.callback, case_id=case_id, outcome=choice, reason=reason))
 
     def judge_buttons(view, record):
-        view.form("ui.hearing", schedule.callback, record.id,
-                  Field("ui.date", 50, placeholder="2027-01-15T19:00:00+03:00"))
-        if record.hearing_at is None:
+        view.button("ui.hearing", partial(hearing_picker, case_id=record.id, schedule=schedule.callback), row=3)
+        if record.hearing_at is None or record.hearing_at > datetime.now(UTC) or record.paused:
             return
         outcomes = {
             CaseKind.ADMINISTRATIVE: tuple(AdministrativeOutcome),
@@ -372,14 +376,11 @@ def _add_case_commands(court: app_commands.Group, guild_scope: discord.Object,
         }
         for outcome in outcomes[record.kind]:
             prefix = "court.case.choice.outcome." if record.kind == CaseKind.ADMINISTRATIVE else "ui."
-            fields = [Field("ui.public_reason", ACT_DECISION_REASON_MAX_LENGTH)]
+            key = prefix + outcome.value.lower()
+            fields = [Field("ui.public_reason", ACT_DECISION_REASON_MAX_LENGTH, paragraph=True)]
             if outcome is MeritsOutcome.GUILTY:
-                fields.extend((
-                    Field("ui.article", ARTICLE_MAX_LENGTH, required=False),
-                    Field("ui.fine", 40, placeholder="30, 10, 50", required=False),
-                    Field("ui.custody", 40, placeholder="3, 1, 6", required=False),
-                ))
-            view.form(prefix + outcome.value.lower(), partial(decide, outcome=outcome), record.id, *fields)
+                fields.append(Field("judge.article", ARTICLE_MAX_LENGTH, required=False))
+            view.form(key, partial(decide, outcome=outcome, key=key), record.id, *fields)
 
     @cases.command(name="civil", description=command_description("court.case.civil"))
     @app_commands.describe(
@@ -485,6 +486,14 @@ def _add_case_commands(court: app_commands.Group, guild_scope: discord.Object,
                 view.button("ui.decision", partial(decision.callback, case_id=case_id), style=discord.ButtonStyle.primary)
             elif is_judge:
                 judge_buttons(view, record)
+            if record.administrative_outcome is None and record.merits_outcome is None:
+                for role in await service.recusal_options(interaction.guild_id, interaction.user.id, case_id):
+                    key = "court.recuse_" + role.lower()
+                    prompt = f"**{message(interaction.locale, key)}**\n" + message(
+                        interaction.locale, "court.recuse_check", id=str(case_id))
+                    view.button(key, partial(confirm_action, prompt=prompt, action=partial(
+                        recuse.callback, case_id=case_id, role=app_commands.Choice(name=role, value=role),
+                    )), row=3)
             view.button("ui.refresh", partial(show.callback, case_id=case_id))
             view.button("ui.cases", list_cases.callback)
             await send_private_lines(interaction, *parts, view=view)
@@ -561,11 +570,18 @@ def _add_case_commands(court: app_commands.Group, guild_scope: discord.Object,
             case_id, candidate_id, count = await service.substitute_details(
                 interaction.guild_id, interaction.user.id, proposal_id, role=role.value,
             )
+            view = Actions(interaction)
+            view.button("ui.show_case", partial(show.callback, case_id=case_id))
+            details = message(interaction.locale, f"court.case.substitute.details.{role.value.lower()}",
+                              case_id=str(case_id), candidate=f"<@{candidate_id}>")
+            if count < 2 and await service.can_sign_substitute(
+                interaction.guild_id, interaction.user.id, proposal_id, role=role.value,
+            ):
+                sign = cases.get_command("approve_" + role.value.lower())
+                view.confirm("menu.sign", details + "\n" + message(interaction.locale, "court.sign_prompt"),
+                             partial(sign.callback, proposal_id=proposal_id))
             await send_private_lines(
-                interaction,
-                message(interaction.locale, f"court.case.substitute.details.{role.value.lower()}",
-                        case_id=str(case_id), candidate=f"<@{candidate_id}>"),
-                message(interaction.locale, "court.approvals", count=str(count)),
+                interaction, details, message(interaction.locale, "court.approvals", count=str(count)), view=view,
             )
 
     @cases.command(name="recuse", description=command_description("court.case.recuse"))
@@ -829,5 +845,5 @@ def add_court_commands(
             await send_private_lines(interaction, *_nomination_details(interaction.locale, nomination), view=view)
 
     if case_service is not None:
-        _add_case_commands(court, guild_scope, case_service, currency_symbol)
+        _add_case_commands(tree, court, guild_scope, case_service, currency_symbol)
     tree.add_command(court, guild=guild_scope)

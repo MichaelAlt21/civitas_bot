@@ -15,6 +15,7 @@ from .citizens import _to_citizen
 from .market import PostgresMarketRepository
 from .market_models import OrganizationRow
 from .models import CitizenRow
+from .residences import ResidenceRepository
 
 
 def _to_asset(row: AssetRow) -> Asset:
@@ -76,7 +77,7 @@ def _to_resale(row: AssetResaleRow, name: str | None = None) -> AssetResale:
     )
 
 
-class PostgresAssetRepository(PostgresMarketRepository):
+class PostgresAssetRepository(ResidenceRepository, PostgresMarketRepository):
     async def is_allowed(self, discord_guild_id: int, user_id: int) -> bool:
         return await PostgresAdmissionRepository(self._session).is_allowed(discord_guild_id, user_id)
 

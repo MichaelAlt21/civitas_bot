@@ -1,4 +1,4 @@
-"""Menu links to existing read-only commands. No personal text or amounts in pickers."""
+"""Private menu links to records and draft forms. No personal text or amounts in pickers."""
 
 import discord
 
@@ -10,10 +10,12 @@ PAGE_SIZE = 8
 PANELS = {
     "president": ("👑", ("decree register", "court nominate", "court propose_removal", "prosecutor nominate",
                         "prosecutor propose_removal", "court case nominate_judge", "court case nominate_prosecutor",
-                        "contracts create", "contracts list", "treasury budget")),
+                        "contracts create", "contracts list", "treasury budget", "treasury report",
+                        "city projects", "government offices", "law list", "decree list", "court case returns", "city paper")),
     "senator": ("🏛️", ("law register", "law revision", "decree revision", "court nomination", "court removal",
                        "prosecutor motion", "court case substitute", "treasury budget", "treasury approve_budget",
-                       "contracts list")),
+                       "contracts list", "treasury report", "city projects", "government offices",
+                       "law list", "decree list", "court case returns", "city paper", "city history")),
     "judge": ("⚖️", ("court case list", "court case show", "court case schedule", "court case recuse",
                      "court case decision", "law list", "decree list")),
     "prosecutor": ("📜", ("court case list", "court case charge", "court case challenge", "court case challenge_decree",
@@ -24,6 +26,13 @@ PANELS = {
 
 # A notification opens a record. Every operation still needs its normal form or confirmation.
 ROUTES = {
+    "appeal_vote": ("court appeal show", "case_id"),
+    "replace_judge": ("court case nominate_judge", "case_id"),
+    "replace_prosecutor": ("court case nominate_prosecutor", "case_id"),
+    "sign_judge": ("court case substitute", "proposal_id"),
+    "sign_prosecutor": ("court case substitute", "proposal_id"),
+    "appeal_deadline": ("court case decision", "case_id"),
+    "visit": ("assets homes", "home_id"),
     "monument_consent": ("city history", "monument_id"),
     "monument_review": ("city history", "monument_id"),
     **{key: ("market order", "order_id") for key in ("deliver", "accept", "order_dispute")},
@@ -41,6 +50,17 @@ ROUTES = {
     "appeal": ("court appeal show", "case_id"),
     "election": ("election commission inspect", "election_id"),
     "protocol": ("election commission inspect", "election_id"),
+    "cancel_vote": ("election commission inspect", "election_id"),
+}
+
+
+QUEUES = {
+    "case": {"case", "paused", "hearing", "appeal_deadline"},
+    "commission": {"election", "protocol", "appeal", "cancel_vote"},
+    "president": {"replace_judge", "replace_prosecutor"},
+    "senator": {"law", "decree", "nomination", "removal", "motion", "contract_check",
+                "sign_judge", "sign_prosecutor", "monument_review"},
+    "justice": {"appeal_vote"},
 }
 
 

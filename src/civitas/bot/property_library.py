@@ -14,6 +14,7 @@ class Listing:
     en: str
     story_ru: str
     story_en: str
+    art: str = ""
 
     @property
     def name(self):
@@ -60,20 +61,45 @@ PROPERTIES = (
             "A kitchen on wheels. Invent a signature dish for the city festival."),
     Listing(AssetKind.TOOLS, "Набор картографа", "Cartographer’s kit",
             "Компас и старый план улиц. Нарисуйте секретный маршрут между районами.",
-            "A compass and an old street map. Sketch a secret route between districts."),
+            "A compass and an old street map. Sketch a secret route between districts.", "map"),
     Listing(AssetKind.TOOLS, "Печатный станок", "Printing press",
             "Ручной станок с медными литерами. Придумайте плакат или сатирическую листовку.",
             "A hand press with copper type. Design a poster or satirical leaflet."),
     Listing(AssetKind.EQUIPMENT, "Телескоп «Полярис»", "Polaris telescope",
             "Латунная труба и звёздный атлас. Дайте имя созвездию над городом.",
-            "A brass telescope and star atlas. Name a constellation over the city."),
+            "A brass telescope and star atlas. Name a constellation over the city.", "scope"),
     Listing(AssetKind.EQUIPMENT, "Камера «Кадр»", "Frame camera",
             "Плёночная камера первого выпуска. Придумайте сюжет для репортажа из прошлого.",
-            "An early film camera. Stage a news report from the past."),
+            "An early film camera. Stage a news report from the past.", "camera"),
     Listing(AssetKind.EQUIPMENT, "Патефон «Аврора»", "Aurora gramophone",
             "В футляре осталась одна пластинка. Что звучало на первом городском балу?",
-            "One record is left in the case. What was playing at the first city ball?"),
+            "One record is left in the case. What was playing at the first city ball?", "record"),
+    Listing(AssetKind.EQUIPMENT, "Маяк в миниатюре", "Miniature lighthouse",
+            "На донышке вырезана дата. Какое судно вошло в гавань в тот день?",
+            "A date is carved into the base. Which ship sailed into port that day?", "beacon"),
+    Listing(AssetKind.EQUIPMENT, "Медаль основания", "Founding medal",
+            "На обороте оставили место для девиза. Какие слова выбрали бы вы?",
+            "There is space for a motto on the back. What would you inscribe?", "medal"),
+    Listing(AssetKind.EQUIPMENT, "Маска премьеры", "Opening night mask",
+            "Актёр оставил маску после премьеры. Угадайте его последнюю реплику.",
+            "An actor left this mask backstage. What was their closing line?", "mask"),
+    Listing(AssetKind.EQUIPMENT, "Дирижабль «Ветер»", "Breeze airship",
+            "Модель первого почтового рейса. Кому адресована открытка в гондоле?",
+            "A model of the first airmail flight. Who is the postcard in its gondola for?", "airship"),
+    Listing(AssetKind.EQUIPMENT, "Часы ратуши", "Town hall clock",
+            "Стрелки замерли без десяти два. Найдите событие для этой минуты в летописи.",
+            "The hands stopped at ten to two. Find a moment in the chronicle that fits.", "clock"),
+    Listing(AssetKind.EQUIPMENT, "Снежный шар «Огни»", "City lights snow globe",
+            "Внутри идёт снег даже в июле. Какой праздник отмечают жители миниатюрного города?",
+            "It snows inside even in July. What is the tiny city celebrating?", "globe"),
 )
+
+
+def piece_art(piece, fallback="books"):
+    for item in PROPERTIES:
+        if item.name == piece.name and item.purpose == piece.purpose:
+            return item.art or fallback
+    return fallback
 
 
 def listing_name(name, locale):

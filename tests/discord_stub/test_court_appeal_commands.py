@@ -8,7 +8,9 @@ import pytest
 from discord import app_commands
 
 from civitas.app.court import CourtService
-from civitas.app.court_appeals import AppealOutcome, AppealTally, CourtAppeal, CourtAppealError, CourtAppealErrorReason, CourtAppealService
+from civitas.app.court_appeals import (
+    AppealActions, AppealOutcome, AppealTally, CourtAppeal, CourtAppealError, CourtAppealErrorReason, CourtAppealService,
+)
 from civitas.bot.appeals import add_appeal_commands
 from civitas.bot.court import add_court_commands
 from civitas.bot.localization import CommandTranslator
@@ -29,6 +31,7 @@ def commands():
     tree = app_commands.CommandTree(discord.Client(intents=discord.Intents.none()))
     scope = discord.Object(id=GUILD_ID)
     service = Mock(spec=CourtAppealService)
+    service.actions.return_value = AppealActions()
     add_court_commands(tree, guild_scope=scope, service=Mock(spec=CourtService))
     add_appeal_commands(tree, guild_scope=scope, service=service)
     court = tree.get_command("court", guild=scope)

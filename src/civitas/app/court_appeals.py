@@ -152,6 +152,65 @@ def _require_closed_round(appeal: CourtAppeal, round_number: int, now: datetime)
         raise CourtAppealError(CourtAppealErrorReason.VOTING_IN_PROGRESS)
 
 
+@dataclass(frozen=True, slots=True)
+class AppealActions:
+    vote: bool = False
+    manage: bool = False
+    record: bool = False
+    review: bool = False
+    awaiting_signature: bool = False
+
+
+async def _case_and_decision(
+    repository: CourtAppealRepository, guild_id: int, case_id: int,
+) -> tuple[CourtCase, AdministrativeDecision | MeritsDecision]:
+    case = await repository.get_case(guild_id, case_id)
+    if case is None:
+        raise CourtAppealError(CourtAppealErrorReason.NOT_FOUND)
+    if case.kind is CaseKind.ADMINISTRATIVE:
+        decision = await repository.get_act_decision(guild_id, case_id)
+    else:
+        decision = await repository.get_merits_decision(guild_id, case_id)
+    if decision is None:
+        raise CourtAppealError(CourtAppealErrorReason.NOT_FOUND)
+    return case, decision
+
+
+async def _state_representative(repository: CourtAppealRepository, guild_id: int, case: CourtCase) -> int | None:
+    if not (case.for_state or case.against_state):
+        return None
+    substitute = await repository.get_substitute(case.guild_id, case.id, "PROSECUTOR")
+    if substitute is not None:
+        return substitute
+    prosecutor = await repository.get_active_prosecutor(guild_id)
+    if (
+        prosecutor is not None and prosecutor.subject_citizen_id != case.respondent_citizen_id
+        and not await repository.is_recused(case, "PROSECUTOR", prosecutor.subject_citizen_id)
+    ):
+        return prosecutor.subject_citizen_id
+    return None
+
+
+async def appeal_conflicts(repository: CourtAppealRepository, guild_id: int, appeal: CourtAppeal) -> set[int]:
+    case, decision = await _case_and_decision(repository, guild_id, appeal.case_id)
+    excluded = {case.filer_citizen_id, decision.judge_citizen_id, appeal.appellant_citizen_id}
+    revision = (
+        await repository.get_law_revision(guild_id, decision.revision_id)
+        if isinstance(decision, AdministrativeDecision) else None
+    )
+    if revision is not None:
+        excluded.add(revision.proposer_citizen_id)
+        if revision.confirmed_by_citizen_id is not None:
+            excluded.add(revision.confirmed_by_citizen_id)
+    excluded.update(await repository.hearing_judge_ids(case.guild_id, case.id))
+    state_representative = await _state_representative(repository, guild_id, case)
+    if state_representative is not None:
+        excluded.add(state_representative)
+    if case.respondent_citizen_id is not None:
+        excluded.add(case.respondent_citizen_id)
+    return excluded
+
+
 class CourtAppealService:
     def __init__(
         self, unit_of_work: Callable[[], AbstractAsyncContextManager[CourtAppealRepository]], *,
@@ -183,8 +242,8 @@ class CourtAppealService:
         self._require_scope(guild_id, case_id)
         async with self._unit_of_work() as repository:
             actor = await self._write_actor(repository, user_id)
-            case, decision = await self._case_and_decision(repository, case_id)
-            state_representative = await self._state_representative(repository, case)
+            case, decision = await _case_and_decision(repository, self._guild_id, case_id)
+            state_representative = await _state_representative(repository, self._guild_id, case)
             personal_filer = not case.for_state and actor.id == case.filer_citizen_id
             if not personal_filer and actor.id not in (case.respondent_citizen_id, state_representative):
                 raise CourtAppealError(CourtAppealErrorReason.PARTY_REQUIRED)
@@ -289,6 +348,34 @@ class CourtAppealService:
     def is_commissioner(self, user_id: int) -> bool:
         return user_id in self._commissioners
 
+    async def actions(self, guild_id, user_id, record: CourtAppeal) -> AppealActions:
+        """Project only actions for the same round the viewer is reading."""
+        self._require_scope(guild_id, record.case_id)
+        if record.resolved_at is not None or not is_discord_id(user_id):
+            return AppealActions()
+        async with self._unit_of_work() as repo:
+            current = await self._appeal(repo, record.case_id)
+            if (current.resolved_at is not None or current.source_url != record.source_url
+                    or current.round_number != record.round_number):
+                return AppealActions()
+            now = self._now()
+            voting = bool(current.opened_at and current.closes_at and current.opened_at <= now < current.closes_at)
+            vote = voting and user_id in current.eligible_user_ids
+            if not self.is_commissioner(user_id):
+                return AppealActions(vote)
+            try:
+                actor, checked, _ = await self._commission_case(repo, user_id, record.case_id, write=False)
+            except (CourtAppealError, CitizenshipAccessError):
+                return AppealActions(vote)
+            if checked != current:
+                return AppealActions()
+            if current.closes_at is None or now < current.closes_at:
+                return AppealActions(vote, manage=True)
+            tally = await repo.get_appeal_tally(actor.guild_id, record.case_id, current.round_number)
+            return AppealActions(manage=True, record=tally is None,
+                                 review=tally is not None and tally.recorded_by_citizen_id != actor.id,
+                                 awaiting_signature=tally is not None and tally.recorded_by_citizen_id == actor.id)
+
     async def review_tally(self, guild_id: int | None, user_id: int, case_id: int) -> AppealTally:
         self._require_scope(guild_id, case_id)
         async with self._unit_of_work() as repository:
@@ -312,60 +399,17 @@ class CourtAppealService:
         if not is_discord_id(user_id) or user_id not in self._commissioners:
             raise CourtAppealError(CourtAppealErrorReason.COMMISSIONER_REQUIRED)
         actor = await self._write_actor(repository, user_id) if write else await self._eligible_actor(repository, user_id)
-        case, decision = await self._case_and_decision(repository, case_id)
         appeal = await self._appeal(repository, case_id)
-        excluded = {case.filer_citizen_id, decision.judge_citizen_id, appeal.appellant_citizen_id}
-        revision = (
-            await repository.get_law_revision(self._guild_id, decision.revision_id)
-            if isinstance(decision, AdministrativeDecision) else None
-        )
-        if revision is not None:
-            excluded.add(revision.proposer_citizen_id)
-            if revision.confirmed_by_citizen_id is not None:
-                excluded.add(revision.confirmed_by_citizen_id)
-        excluded.update(await repository.hearing_judge_ids(case.guild_id, case.id))
-        state_representative = await self._state_representative(repository, case)
-        if state_representative is not None:
-            excluded.add(state_representative)
-        if case.respondent_citizen_id is not None:
-            excluded.add(case.respondent_citizen_id)
+        excluded = await appeal_conflicts(repository, self._guild_id, appeal)
         if actor.id in excluded:
             raise CourtAppealError(CourtAppealErrorReason.CONFLICT_OF_INTEREST)
         return actor, appeal, excluded
-
-    async def _case_and_decision(
-        self, repository: CourtAppealRepository, case_id: int,
-    ) -> tuple[CourtCase, AdministrativeDecision | MeritsDecision]:
-        case = await repository.get_case(self._guild_id, case_id)
-        if case is None:
-            raise CourtAppealError(CourtAppealErrorReason.NOT_FOUND)
-        if case.kind is CaseKind.ADMINISTRATIVE:
-            decision = await repository.get_act_decision(self._guild_id, case_id)
-        else:
-            decision = await repository.get_merits_decision(self._guild_id, case_id)
-        if decision is None:
-            raise CourtAppealError(CourtAppealErrorReason.NOT_FOUND)
-        return case, decision
 
     async def _appeal(self, repository: CourtAppealRepository, case_id: int) -> CourtAppeal:
         appeal = await repository.get_court_appeal(self._guild_id, case_id)
         if appeal is None:
             raise CourtAppealError(CourtAppealErrorReason.NOT_FOUND)
         return appeal
-
-    async def _state_representative(self, repository: CourtAppealRepository, case: CourtCase) -> int | None:
-        if not (case.for_state or case.against_state):
-            return None
-        substitute = await repository.get_substitute(case.guild_id, case.id, "PROSECUTOR")
-        if substitute is not None:
-            return substitute
-        prosecutor = await repository.get_active_prosecutor(self._guild_id)
-        if (
-            prosecutor is not None and prosecutor.subject_citizen_id != case.respondent_citizen_id
-            and not await repository.is_recused(case, "PROSECUTOR", prosecutor.subject_citizen_id)
-        ):
-            return prosecutor.subject_citizen_id
-        return None
 
     async def _write_actor(self, repository: CourtAppealRepository, user_id: int) -> Citizen:
         if not is_discord_id(user_id):

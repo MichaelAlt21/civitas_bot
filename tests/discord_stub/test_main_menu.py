@@ -383,6 +383,10 @@ async def test_office_card_refresh_and_text_fallback(bot, office, locale):
     assert data["embed"].image.url == "attachment://civitas.png"
     assert discord.utils.format_dt(end, "f") in data["embed"].description
     assert discord.utils.format_dt(end, "R") in data["embed"].description
+    if office in ("president", "senator"):
+        assert message(locale, "desk.inbox") in data["embed"].description
+        assert button(panel, message(locale, "desk.budget"))
+        assert button(panel, message(locale, "ui.contracts"))
     with Image.open(data["attachments"][0].fp) as card:
         assert card.size == (1080, 410)
 
@@ -438,9 +442,10 @@ async def test_personal_panels_and_all_notice_routes_are_serializable(bot, local
     payload = await personal_menu(bot, data, locale)
     panel = payload["view"]
     assert len(panel.notices) == len(ROUTES)
-    for name, key in ROUTES.values():
+    for kind, (name, key) in ROUTES.items():
         assert key in {param.name for param in panel.commands[name].parameters}
-        assert all(p.name == key or not p.required for p in panel.commands[name].parameters)
+        extra = {"candidate"} if kind.startswith("replace_") else {"role"} if kind.startswith("sign_") else set()
+        assert {p.name for p in panel.commands[name].parameters if p.required} <= {key} | extra
     for role, (_, names) in PANELS.items():
         assert set(panel.groups[role]) == set(names)
     for section in panel.sections:
@@ -459,6 +464,36 @@ async def test_personal_panels_and_all_notice_routes_are_serializable(bot, local
     assert not set(PANELS).intersection(panel.sections)
     assert "commission" not in panel.sections and "jobs staff review" not in panel.commands
     assert "diagnostics" not in panel.sections and "inbox" not in panel.sections
+
+
+async def test_court_queues_bind_case_and_role_and_expire_with_mandate(bot):
+    items = (Notice("replace_judge", 41), Notice("case", 7), Notice("appeal_vote", 2))
+    payload = await personal_menu(bot, Agenda(True, ("president",), items))
+    panel = payload["view"]
+    await button(panel, "Требует внимания").callback(interaction(bot))
+    await button(panel, "Мои дела").callback(interaction(bot))
+    assert [o.value for o in next(i for i in panel.children if i.row == 2).options] == ["case/7"]
+    await button(panel, "Требует внимания").callback(interaction(bot))
+    await button(panel, "Назначения по делам").callback(interaction(bot))
+    picker = next(i for i in panel.children if i.row == 2)
+    assert [o.value for o in picker.options] == ["replace_judge/41"]
+    picker._values = ["replace_judge/41"]
+    request = interaction(bot)
+    await picker.callback(request)
+    modal = request.response.send_modal.await_args.args[0]
+    assert modal.bound == {"case_id": 41}
+    assert isinstance(modal.fields[0][1], discord.ui.UserSelect)
+    bot.agenda_service.load.return_value = Agenda(True, ("senator",), (Notice("sign_prosecutor", 73),))
+    await button(panel, "Обновить").callback(interaction(bot))
+    assert panel.focus is None and "president" not in panel.sections
+    await button(panel, "На подпись").callback(interaction(bot))
+    target = panel.commands["court case substitute"]
+    target._callback = AsyncMock()
+    picker = next(i for i in panel.children if i.row == 2)
+    picker._values = ["sign_prosecutor/73"]
+    await picker.callback(interaction(bot))
+    args = target.callback.await_args.kwargs
+    assert args["role"].value == "PROSECUTOR" and args["proposal_id"] == 73
 
 
 async def test_inbox_pagination_card_and_return_reload_permissions(bot):
@@ -500,7 +535,10 @@ async def test_agenda_failure_discards_old_data_but_keeps_ordinary_menu(bot):
 
 
 async def test_arbiter_shortcut_and_return_after_access_changes(bot):
-    payload = await personal_menu(bot, Agenda(True, ("arbiter",), voting=((OfficeKind.PARLIAMENT, START),)))
+    url = "https://poll.example.test/7"
+    payload = await personal_menu(bot, Agenda(True, ("arbiter",), voting=((OfficeKind.PARLIAMENT, START),),
+                                             poll_links=((OfficeKind.PARLIAMENT, url),)))
+    assert button(payload["view"], "Голосовать · Сенат").url == url
     assert "Выборы Сената в EasyPoll" in payload["embed"].description
     panel = payload["view"]
     switch = next(item for item in panel.children if item.row == 0)

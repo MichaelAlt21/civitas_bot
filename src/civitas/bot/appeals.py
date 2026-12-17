@@ -12,7 +12,7 @@ from discord import app_commands
 from civitas.app.citizens import AccessDeniedReason, CitizenshipAccessError
 from civitas.app.court_appeals import CourtAppeal, CourtAppealError, CourtAppealService
 
-from .controls import Action, Actions, Field
+from .controls import Action, Actions, Field, confirm_action
 from .localization import command_description, message
 from .responses import send_private_lines
 
@@ -135,20 +135,43 @@ def add_appeal_commands(
         case_id = record.case_id
         view = Actions(interaction)
         view.button("ui.refresh", partial(show.callback, case_id=case_id))
-        if record.resolved_at is None and service.is_commissioner(interaction.user.id):
+        cases = court.get_command("case")
+        if isinstance(cases, app_commands.Group):
+            decision = cases.get_command("decision")
+            view.button("ui.decision", partial(decision.callback, case_id=case_id), row=3)
+        actions = await service.actions(interaction.guild_id, interaction.user.id, record)
+        details = _appeal_details(interaction.locale, record)
+        if actions.vote and record.source_url:
+            view.add_item(discord.ui.Button(label=message(interaction.locale, "campaign.vote"),
+                                            url=record.source_url, row=3))
+        if actions.awaiting_signature:
+            details.append(message(interaction.locale, "appeal.waiting"))
+        if actions.manage:
             if record.source_url is None:
-                view.form("ui.open_poll", open_vote.callback, case_id,
+                async def preview_poll(click, number, url):
+                    await confirm_action(click, message(click.locale, "appeal.check_link", id=number,
+                                         link=discord.utils.escape_markdown(url)),
+                                         partial(open_vote.callback, case_id=number, source_url=url))
+
+                view.form("ui.open_poll", preview_poll, case_id,
                           Field("ui.source", 500, placeholder=message(interaction.locale, "ui.check_poll_link")))
             else:
                 async def tally(click, identifier, participants, votes):
-                    await record_tally.callback(click, identifier, record.round_number, participants, votes)
+                    prompt = message(click.locale, "appeal.check_votes", id=identifier, n=record.round_number,
+                                     total=participants, votes=votes, quorum=record.quorum)
+                    await confirm_action(click, prompt, partial(record_tally.callback, case_id=identifier,
+                                         round_number=record.round_number, participants=participants,
+                                         votes_to_cancel=votes))
 
                 view.button("ui.voters", partial(voters.callback, case_id=case_id))
-                view.form("ui.protocol", tally, case_id,
-                          Field("ui.participants", 10, number=True, placeholder=message(interaction.locale, "ui.check_count")),
-                          Field("ui.votes_cancel", 10, number=True))
-                view.button("ui.check_tally", partial(check_tally, case_id=case_id))
-        await send_private_lines(interaction, *_appeal_details(interaction.locale, record), view=view)
+                if actions.record:
+                    view.form("ui.protocol", tally, case_id,
+                              Field("ui.participants", 10, number=True,
+                                    placeholder=message(interaction.locale, "ui.check_count")),
+                              Field("ui.votes_cancel", 10, number=True))
+                if actions.review:
+                    view.button("ui.check_tally", partial(check_tally, case_id=case_id))
+        await send_private_lines(interaction, *details, view=view)
 
     @appeal.command(name="file", description=command_description("court.appeal.file"))
     @app_commands.describe(case_id=command_description("court.case.id"))

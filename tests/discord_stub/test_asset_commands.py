@@ -185,7 +185,7 @@ async def test_asset_commands_are_guild_only_and_localized(asset_commands):
     payload = await assets.get_translated_payload(tree, CommandTranslator())
     assert payload["description_localizations"] == {"ru": "Каталог госимущества и владение"}
     commands = {command["name"]: command for command in payload["options"]}
-    assert set(commands) == {"catalog", "mine", "buy", "staff"}
+    assert set(commands) == {"catalog", "mine", "buy", "staff", "homes"}
     for name in ("catalog", "mine"):
         page = next(option for option in commands[name]["options"] if option["name"] == "page")
         assert page["min_value"] == 1

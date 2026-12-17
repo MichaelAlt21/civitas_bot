@@ -386,6 +386,18 @@ class TreasuryService:
                 raise TreasuryError(TreasuryErrorReason.NOT_CONTRACT_PARTY)
             return contract
 
+    async def can_review(self, guild_id, user_id, contract: StateContract | None = None) -> bool:
+        """Visibility only. The expense itself always checks current authority again."""
+        await self._authorize(guild_id, user_id)
+        async with self._unit_of_work() as repo:
+            actor = await self._citizen(repo, user_id)
+            if contract and (actor.guild_id != contract.guild_id or
+                             actor.id in (contract.recipient_citizen_id, contract.proposer_citizen_id)):
+                return False
+            if not self._elected_authority:
+                return user_id in self._approver_user_ids and not (contract is not None and contract.project)
+            return await repo.has_active_office(actor.guild_id, actor.id, OfficeKind.PARLIAMENT, self._clock())
+
     async def preview_contract_action(
         self, guild_id: int | None, user_id: int, contract_id: int, *, action: Literal["reserve", "pay"],
     ) -> StateContract:

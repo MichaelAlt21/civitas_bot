@@ -2,8 +2,8 @@
 
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, replace
+from datetime import UTC, datetime, timedelta
 from enum import StrEnum
 from typing import Protocol
 
@@ -169,6 +169,7 @@ class CourtCaseRepository(Protocol):
     async def get_active_prosecutor(self, discord_guild_id: int) -> ProsecutorMotion | None: ...
     async def get_active_court_nomination(self, discord_guild_id: int, at: datetime) -> CourtNomination | None: ...
     async def get_law_revision(self, discord_guild_id: int, revision_id: int) -> LawRevision | None: ...
+    async def required_correction_cases(self, revision: LawRevision, *, at: datetime) -> set[int]: ...
     async def get_effective_law(self, discord_guild_id: int, code: str, at: datetime) -> LawRevision | None: ...
 
     async def find_case(self, guild_id: int, request_key: str) -> CourtCase | None: ...
@@ -519,6 +520,44 @@ class CourtCaseService:
                 self._guild_id, act_kind, limit=CASE_PAGE_SIZE, offset=(page - 1) * CASE_PAGE_SIZE,
             )
 
+    async def correction_code(self, guild_id: int | None, user_id: int, decision: AdministrativeDecision) -> str | None:
+        """Offer a correction of the current suspension to the originating office only."""
+        self._require_guild(guild_id)
+        if decision.outcome is not AdministrativeOutcome.GRANTED:
+            return None
+        async with self._unit_of_work() as repo:
+            actor = await self._eligible_citizen(repo, user_id)
+            now = self._now()
+            office = OfficeKind.PRESIDENT if decision.act_kind == ActKind.DECREE else OfficeKind.PARLIAMENT
+            if (actor is None or actor.guild_id != decision.guild_id
+                    or not await repo.has_active_office(actor.guild_id, actor.id, office, now)):
+                return None
+            revision = await repo.get_law_revision(self._guild_id, decision.revision_id)
+            if revision is None or revision.act_kind != decision.act_kind:
+                return None
+            next_revision = replace(revision, effective_at=now + timedelta(microseconds=1))
+            required = await repo.required_correction_cases(next_revision, at=now)
+            return revision.code if decision.case_id in required else None
+
+    async def recusal_options(self, guild_id: int | None, user_id: int, case_id: int) -> tuple[str, ...]:
+        self._require_guild(guild_id)
+        async with self._unit_of_work() as repo:
+            actor = await self._eligible_citizen(repo, user_id)
+            if not actor:
+                return ()
+            case = await self._require_case(repo, case_id)
+            if case.administrative_outcome or case.merits_outcome:
+                return ()
+            judge = await repo.get_active_court_nomination(self._guild_id, self._now())
+            prosecutor = await repo.get_active_prosecutor(self._guild_id) if case.for_state or case.against_state else None
+            options = []
+            for role, incumbent in (("JUDGE", judge and judge.candidate_citizen_id),
+                                    ("PROSECUTOR", prosecutor and prosecutor.subject_citizen_id)):
+                if (actor.id == incumbent and not await repo.is_recused(case, role, actor.id)
+                        and await repo.get_substitute(actor.guild_id, case.id, role) is None):
+                    options.append(role)
+            return tuple(options)
+
     async def recuse(self, guild_id: int | None, user_id: int, case_id: int, *, role: str) -> None:
         self._require_guild(guild_id)
         _check_number(case_id, CourtCaseErrorReason.NOT_FOUND)
@@ -595,6 +634,35 @@ class CourtCaseService:
                 raise CitizenshipAccessError(AccessDeniedReason.NOT_ALLOWED)
             return case_id, candidate_user_id, sum(signer is not None for signer in (first_signer, second_signer))
 
+    async def can_sign_substitute(self, guild_id, user_id, proposal_id, *, role: str) -> bool:
+        self._require_guild(guild_id)
+        async with self._unit_of_work() as repo:
+            actor = await self._eligible_citizen(repo, user_id)
+            if actor is None:
+                return False
+            proposal = await repo.get_substitute_proposal(actor.guild_id, proposal_id, role)
+            if not proposal or proposal[4] is not None or proposal[3] == actor.id:
+                return False
+            try:
+                await self._check_signature(repo, actor, proposal, role)
+            except CourtCaseError:
+                return False
+            return True
+
+    async def _check_signature(self, repository, actor, proposal, role):
+        case_id, proposer_id, candidate_user_id, _, _ = proposal
+        now = self._now()
+        candidate = await self._eligible_citizen(repository, candidate_user_id)
+        if (
+            candidate is None or actor.id in (proposer_id, candidate.id)
+            or not await repository.has_active_office(actor.guild_id, actor.id, OfficeKind.PARLIAMENT, now)
+            or not await repository.has_active_office(actor.guild_id, proposer_id, OfficeKind.PRESIDENT, now)
+        ):
+            raise CourtCaseError(CourtCaseErrorReason.SUBSTITUTE_NOT_ALLOWED)
+        case = await self._require_case(repository, case_id)
+        await self._check_substitute_candidate(repository, case, candidate.id, now, role)
+        return now
+
     async def approve_case_substitute(
         self, guild_id: int | None, user_id: int, proposal_id: int, *, role: str,
     ) -> bool:
@@ -602,22 +670,13 @@ class CourtCaseService:
         _check_number(proposal_id, CourtCaseErrorReason.NOT_FOUND)
         async with self._unit_of_work() as repository:
             actor = await self._lock_for_actor(repository, user_id)
-            now = self._now()
             proposal = await repository.get_substitute_proposal(actor.guild_id, proposal_id, role)
             if proposal is None:
                 raise CourtCaseError(CourtCaseErrorReason.NOT_FOUND)
-            case_id, proposer_id, candidate_user_id, first_signer, second_signer = proposal
+            _, _, _, first_signer, second_signer = proposal
             if actor.id in (first_signer, second_signer):
                 return second_signer is not None
-            candidate = await self._eligible_citizen(repository, candidate_user_id)
-            if (
-                candidate is None or actor.id in (proposer_id, candidate.id)
-                or not await repository.has_active_office(actor.guild_id, actor.id, OfficeKind.PARLIAMENT, now)
-                or not await repository.has_active_office(actor.guild_id, proposer_id, OfficeKind.PRESIDENT, now)
-            ):
-                raise CourtCaseError(CourtCaseErrorReason.SUBSTITUTE_NOT_ALLOWED)
-            case = await self._require_case(repository, case_id)
-            await self._check_substitute_candidate(repository, case, candidate.id, now, role)
+            now = await self._check_signature(repository, actor, proposal, role)
             return await repository.sign_substitute(actor.guild_id, proposal_id, actor.id, now, role)
 
     async def _check_substitute_candidate(

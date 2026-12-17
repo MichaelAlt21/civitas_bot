@@ -52,15 +52,24 @@ async def test_voting_reminder_uses_snapshot_extension_and_candidate_conflict(de
     repo, service = desk
     end = NOW + timedelta(hours=12)
     poll = SimpleNamespace(id=4, office=OfficeKind.PRESIDENT, candidate_citizen_ids=(5,),
+                           ballot_url="https://poll.example.test/4",
                            eligible_citizen_ids=(5, 7), status=ElectionStatus.EXTENDED,
                            closes_at=NOW - timedelta(hours=12), extended_until=end)
     repo.list_unfinished_elections.return_value = [poll]
     data = await service.load(101, 105)
     assert data.voting == ((OfficeKind.PRESIDENT, end),) and not data.items
+    assert data.poll_links == ((OfficeKind.PRESIDENT, poll.ballot_url),)
     poll.candidate_citizen_ids = (7,)
     poll.eligible_citizen_ids = (7,)
     data = await service.load(101, 105)
-    assert not data.voting and data.items == (Notice("election", 4, end),)
+    assert not data.voting and not data.poll_links and data.items == (Notice("election", 4, end),)
     poll.eligible_citizen_ids = (5, 7)
     poll.extended_until = NOW
     assert not (await service.load(101, 105)).voting
+    poll.status = ElectionStatus.PENDING_CERTIFICATION
+    protocol = SimpleNamespace(recorded_by_citizen_id=5)
+    repo.get_election.return_value = SimpleNamespace(protocol=protocol, cancellation=None, certified_at=None,
+                                                      is_cancelled=False)
+    assert not (await service.load(101, 105)).items
+    protocol.recorded_by_citizen_id = 7
+    assert (await service.load(101, 105)).items == (Notice("protocol", 4),)

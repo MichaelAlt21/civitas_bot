@@ -28,6 +28,7 @@ class Field:
     placeholder: str | None = None
     number: bool = False
     required: bool = True
+    label: str | None = None
 
 
 class Form(discord.ui.Modal):
@@ -42,7 +43,7 @@ class Form(discord.ui.Modal):
                 max_length=field.limit, required=field.required, default=field.default, placeholder=field.placeholder,
             )
             self.inputs.append((field, item))
-            self.add_item(discord.ui.Label(text=message(click.locale, field.key), component=item))
+            self.add_item(discord.ui.Label(text=field.label or message(click.locale, field.key), component=item))
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         return self.owner == (interaction.guild_id, interaction.user.id)
@@ -55,7 +56,7 @@ class Form(discord.ui.Modal):
                 field.number and not (text.isascii() and text.isdecimal())
             ):
                 await interaction.response.send_message(
-                    message(interaction.locale, "ui.invalid", field=message(interaction.locale, field.key)),
+                    message(interaction.locale, "ui.invalid", field=field.label or message(interaction.locale, field.key)),
                     ephemeral=True,
                 )
                 return
@@ -134,6 +135,15 @@ class Actions(discord.ui.View):
         self.button(key, open_form, style=style)
 
 
+async def private_panel(click: discord.Interaction, prompt: str, view: Actions) -> None:
+    options = dict(view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+    if len(prompt.encode("utf-16-le")) <= 4000:
+        await click.response.send_message(prompt, **options)
+    else:
+        # A full ruling or a large slate can exceed the plain message limit.
+        await click.response.send_message(embed=discord.Embed(description=prompt), **options)
+
+
 async def confirm_action(click: discord.Interaction, prompt: str, action: Action) -> None:
     confirmation = Actions(click)
 
@@ -149,11 +159,9 @@ async def confirm_action(click: discord.Interaction, prompt: str, action: Action
             return
         confirmation.stop()
         await cancel_click.response.edit_message(
-            content=message(cancel_click.locale, "confirmation.cancelled"), view=None,
+            content=message(cancel_click.locale, "confirmation.cancelled"), embed=None, view=None,
         )
 
     confirmation.button("ui.confirm", confirm, style=discord.ButtonStyle.primary)
     confirmation.button("confirmation.cancel", cancel)
-    await click.response.send_message(
-        prompt, view=confirmation, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
-    )
+    await private_panel(click, prompt, confirmation)

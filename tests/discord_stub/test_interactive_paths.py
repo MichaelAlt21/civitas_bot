@@ -10,9 +10,9 @@ import pytest
 from discord import app_commands
 
 from civitas.app.court import CourtService
-from civitas.app.court_appeals import CourtAppealService
+from civitas.app.court_appeals import AppealActions, CourtAppealService
 from civitas.app.court_cases import AppealStatus, CourtCaseService, MeritsOutcome
-from civitas.app.government import GovernmentService
+from civitas.app.government import Ballot, Campaign, CampaignBoard, GovernmentService
 from civitas.app.jobs import JobService
 from civitas.app.law import LawService
 from civitas.app.market import MarketService
@@ -246,10 +246,78 @@ async def test_public_election_dropdown_reloads_result_privately_for_reader(tree
     assert not reply.kwargs["ephemeral"]
     detail = await pick(reply.kwargs["view"], elections.OPEN.id, 111)
     assert detail.followup.send.await_args.kwargs["ephemeral"]
-    assert {item.label for item in view(detail).children} == {"Состав власти", "Итоги выборов"}
+    assert {item.label for item in view(detail).children} == {"Состав власти", "Итоги выборов", "Выдвижение"}
     assert not await view(detail).interaction_check(click(112))
     service.get_public_result.assert_awaited_once_with(GUILD.id, 111, elections.OPEN.id)
     service.get_election.assert_not_awaited()
+
+
+async def test_nomination_and_ballot_from_results(tree):
+    service = Mock(spec=GovernmentService)
+    add_government_commands(tree, guild_scope=GUILD, government_service=service)
+    service.list_results.return_value = ()
+    office = elections.OPEN.office
+    board = CampaignBoard(office, 0, 1, (), False)
+    service.campaigns.return_value = board
+    listing = click()
+    await tree.get_command("election", guild=GUILD).get_command("results").callback(listing)
+    selection = click()
+    await button(view(listing), "Выдвижение").callback(selection)
+    page = click()
+    await button(selection.response.send_message.await_args.kwargs["view"], "Президент").callback(page)
+    service.campaigns.assert_awaited_once_with(GUILD.id, USER, office)
+    preview = await submit(await form(view(page), "Выдвинуться"), "New park")
+    service.change_campaign.assert_not_awaited()
+    await button(preview.response.send_message.await_args.kwargs["view"], "Подтвердить").callback(click())
+    service.change_campaign.assert_awaited_once_with(GUILD.id, USER, board, "New park")
+    service.ballots.return_value = (Ballot(1, office, 1, 4, elections.OPEN.closes_at, (USER,),
+                                           elections.SOURCE, (Campaign(1, USER, "New park"),)),)
+    vote = click()
+    await button(view(listing), "Текущие выборы").callback(vote)
+    assert button(view(vote), "Голосовать").url == elections.SOURCE
+    assert "New park" in vote.followup.send.await_args.args[0]
+
+
+async def test_guided_tally_and_link_require_confirmation(tree):
+    service = Mock(spec=GovernmentService)
+    add_government_commands(tree, guild_scope=GUILD, government_service=service)
+    group = tree.get_command("election", guild=GUILD).get_command("commission")
+    now = datetime.now(UTC)
+    record = replace(elections.OPEN, opens_at=now - timedelta(hours=1), closes_at=now + timedelta(hours=1))
+    service.get_election.return_value = record
+    service.publish_ballot.return_value = replace(record, ballot_url=elections.SOURCE)
+    detail = click()
+    await group.get_command("inspect").callback(detail, record.id)
+    setup = click()
+    await button(view(detail), "Подготовить EasyPoll").callback(setup)
+    assert "Воздерживаюсь" in setup.followup.send.await_args.args[0]
+    assert "Внести протокол" not in {c.label for c in view(detail).children}
+    link = await submit(await form(view(detail), "Прикрепить опрос"), elections.SOURCE)
+    service.publish_ballot.assert_not_awaited()
+    attached = click()
+    await button(link.response.send_message.await_args.kwargs["view"], "Подтвердить").callback(attached)
+    service.publish_ballot.assert_awaited_once_with(GUILD.id, USER, record.id, elections.SOURCE)
+    assert "По кандидатам" not in {c.label for c in view(attached).children}
+    service.get_election.return_value = replace(record, closes_at=now - timedelta(minutes=1),
+                                                ballot_url=elections.SOURCE)
+    closed = click()
+    await group.get_command("inspect").callback(closed, record.id)
+    form_start = await form(view(closed), "По кандидатам")
+    assert form_start.children[0].component.default == elections.SOURCE
+    step = await submit(form_start, elections.SOURCE, "2", "audit")
+    panel = step.response.send_message.await_args.kwargs["view"]
+    invalid = await submit(await form(panel, "Ввести голоса"), "2", "1")
+    assert "Число голосов" in invalid.response.send_message.await_args.args[0]
+    preview = await submit(await form(panel, "Ввести голоса"), "1", "0")
+    assert "Воздержались 1" in preview.response.send_message.await_args.args[0]
+    service.record_protocol.assert_not_awaited()
+    service.record_protocol.return_value = replace(record, protocol=elections.PROTOCOL,
+                                                    status=ElectionStatus.PENDING_CERTIFICATION)
+    await button(preview.response.send_message.await_args.kwargs["view"], "Подтвердить").callback(click())
+    service.record_protocol.assert_awaited_once_with(
+        GUILD.id, USER, record.id, source_url=elections.SOURCE, participants=2,
+        tallies={1202: 1, 1203: 0}, reason="audit",
+    )
 
 
 async def test_commission_protocol_prefill_and_validation(tree):
@@ -274,7 +342,12 @@ async def test_commission_protocol_prefill_and_validation(tree):
         GUILD.id, USER, elections.OPEN.id, source_url=elections.SOURCE, participants=2,
         tallies={1202: 2, 1203: 0}, reason="audit",
     )
-    assert button(view(result), "Заверить итог")
+    assert "Заверить итог" not in {c.label for c in view(result).children}
+    service.get_election.return_value = service.record_protocol.return_value
+    service.independent_review.return_value = frozenset({"certify"})
+    independent = click(USER + 100)
+    await group.get_command("inspect").callback(independent, elections.OPEN.id)
+    assert button(view(independent), "Заверить итог")
     service.certify_election.assert_not_awaited()
 
 
@@ -291,16 +364,41 @@ async def test_court_role_visibility_and_sanction_form(tree):
     assert "Private facts" not in ordinary.followup.send.await_args.args[0]
     assert all(item.label != "Назначить заседание" for item in view(ordinary).children)
     judge = await pick(view(request), court.CASE_ID)
-    invalid = await submit(await form(view(judge), "Признать виновным"), "grounds", "Art. 1", "10", "")
+    draft = await submit(await form(view(judge), "Признать виновным"), "grounds", "Art. 1")
+    panel = draft.response.send_message.await_args.kwargs["view"]
+    invalid = await submit(await form(panel, "Штраф · 10–100"), "9", "10", "50")
     assert invalid.response.send_message.await_args.kwargs["ephemeral"]
     service.decide_merits.assert_not_awaited()
     service.decide_merits.return_value = court.MeritsDecision(
         1, court.CASE_ID, court.CaseKind.CRIMINAL, 18, MeritsOutcome.GUILTY, "grounds", 4, court.HEARING,
     )
-    await submit(await form(view(judge), "Признать виновным"), "grounds", "Art. 1", "20,10,50", "3,1,4")
+    fine = await submit(await form(panel, "Штраф · 10–100"), "20", "10", "50")
+    both = await submit(await form(fine.response.send_message.await_args.kwargs["view"], "Заключение · 1–24 ч"), "3", "1", "4")
+    prompt = click()
+    await button(both.response.send_message.await_args.kwargs["view"], "Проверить приговор").callback(prompt)
+    service.decide_merits.assert_not_awaited()
+    await button(prompt.response.send_message.await_args.kwargs["view"], "Подтвердить").callback(click())
     payload = service.decide_merits.await_args.kwargs
     assert payload["outcome"] == MeritsOutcome.GUILTY
     assert payload["sentence"].fine.value == 20 and payload["sentence"].custody.value == 3
+
+
+async def test_hearing_slots_are_future_and_confirmed():
+    from civitas.bot.hearing import hearing_picker
+
+    request = click()
+    request.created_at = datetime(2026, 12, 16, 16, 30, tzinfo=UTC)
+    schedule = AsyncMock()
+    await hearing_picker(request, case_id=41, schedule=schedule)
+    panel = request.response.send_message.await_args.kwargs["view"]
+    options = panel.children[0].options
+    assert options[0].label == "16.12 · 20:00"
+    assert all(int(item.value) > request.created_at.timestamp() for item in options)
+    review = await pick(panel, options[0].value)
+    schedule.assert_not_awaited()
+    confirm = click()
+    await button(review.response.send_message.await_args.kwargs["view"], "Подтвердить").callback(confirm)
+    schedule.assert_awaited_once_with(confirm, case_id=41, hearing_at="2026-12-16T20:00:00+03:00")
 
 
 async def test_challenge_and_appeal_require_explicit_action(tree):
@@ -327,20 +425,27 @@ async def test_challenge_and_appeal_require_explicit_action(tree):
     service.decision.return_value = replace(court.verdict(), decided_at=datetime.now(UTC))
     service.case_access.return_value = (court.record(), True, False)
     decision = click()
+    service.correction_code.return_value = "CIV-01"
     await tree.get_command("court", guild=GUILD).get_command("case").get_command("decision").callback(decision, 41)
+    correction = await form(view(decision), "Зарегистрировать исправление")
+    assert correction.bound == {"code": "CIV-01", "correction_case_id": 41}
+    assert [param.name for param, _ in correction.fields] == ["title", "text", "source_url", "effective_at"]
+    laws.register.assert_not_awaited()
     prompt = click()
     await button(view(decision), "Подать апелляцию").callback(prompt)
     appeal.file.assert_not_awaited()
     appeal.is_commissioner.return_value = False
+    appeal.actions.return_value = AppealActions()
     appeal.file.return_value = appeals.appeal_record()
     confirmation = prompt.response.send_message.await_args.kwargs["view"]
     sent = click()
     await button(confirmation, "Подтвердить").callback(sent)
     await button(confirmation, "Подтвердить").callback(click())
     appeal.file.assert_awaited_once_with(GUILD.id, USER, 41)
-    assert [item.label for item in view(sent).children] == ["Обновить"]
+    assert [item.label for item in view(sent).children] == ["Обновить", "Решение"]
 
     service.case_access.return_value = (replace(court.summary(), appeal_status=AppealStatus.OVERTURNED), False, False)
+    service.correction_code.return_value = None
     cancelled = click()
     await tree.get_command("court", guild=GUILD).get_command("case").get_command("decision").callback(cancelled, 41)
     assert "Отменено по апелляции" in cancelled.followup.send.await_args.args[0]
@@ -399,6 +504,36 @@ async def test_candidate_picker_previews_without_opening_or_pinging(tree):
     assert kwargs["office"] == elections.OfficeKind.PRESIDENT
 
 
+async def test_recusal_and_independent_signature_require_confirmation(tree):
+    service = Mock(spec=CourtCaseService)
+    add_court_commands(tree, guild_scope=GUILD, service=Mock(spec=CourtService), case_service=service)
+    cases = tree.get_command("court", guild=GUILD).get_command("case")
+    service.case_access.return_value = (court.record(), True, True)
+    service.recusal_options.return_value = ("JUDGE",)
+    detail = click()
+    await cases.get_command("show").callback(detail, court.CASE_ID)
+    prompt = click()
+    await button(view(detail), "Самоотвод судьи").callback(prompt)
+    service.recuse.assert_not_awaited()
+    await button(prompt.response.send_message.await_args.kwargs["view"], "Подтвердить").callback(click())
+    service.recuse.assert_awaited_once_with(GUILD.id, USER, court.CASE_ID, role="JUDGE")
+
+    service.substitute_details.return_value = (court.CASE_ID, 555, 1)
+    service.can_sign_substitute.return_value = True
+    service.approve_case_substitute.return_value = True
+    proposal = click()
+    role = app_commands.Choice(name="State", value="PROSECUTOR")
+    await cases.get_command("substitute").callback(proposal, 77, role)
+    preview = click()
+    await button(view(proposal), "Подписать предложение").callback(preview)
+    service.approve_case_substitute.assert_not_awaited()
+    await button(preview.response.send_message.await_args.kwargs["view"], "Подтвердить").callback(click())
+    service.approve_case_substitute.assert_awaited_once_with(GUILD.id, USER, 77, role="PROSECUTOR")
+    service.can_sign_substitute.return_value = False
+    await cases.get_command("substitute").callback(proposal, 77, role)
+    assert "Подписать предложение" not in {i.label for i in view(proposal).children}
+
+
 async def test_appeal_review_checks_second_commissioner_and_binds_round(tree):
     service = Mock(spec=CourtAppealService)
     add_court_commands(tree, guild_scope=GUILD, service=Mock(spec=CourtService))
@@ -406,10 +541,18 @@ async def test_appeal_review_checks_second_commissioner_and_binds_round(tree):
     group = tree.get_command("court", guild=GUILD).get_command("appeal")
     service.is_commissioner.return_value = True
     service.show.return_value = replace(appeals.appeal_record(), round_number=2)
+    service.actions.side_effect = [AppealActions(manage=True, record=True), AppealActions(manage=True, review=True),
+                                   AppealActions()]
     service.review_tally.return_value = appeals.AppealTally(1, 41, 2, 12, 7, 5, appeals.CLOSES)
     service.confirm.return_value = replace(service.show.return_value, resolved_at=appeals.CLOSES)
     card, review = click(), click()
     await group.get_command("show").callback(card, 41)
+    preview = await submit(await form(view(card), "Внести протокол"), "7", "5")
+    assert "Раунд 2" in preview.response.send_message.await_args.args[0]
+    service.record.assert_not_awaited()
+    assert "Сверить протокол" not in {i.label for i in view(card).children}
+    await group.get_command("show").callback(card, 41)
+    assert "Внести протокол" not in {i.label for i in view(card).children}
     await button(view(card), "Сверить протокол").callback(review)
     service.review_tally.assert_awaited_once_with(GUILD.id, USER, 41)
     assert "Раунд 2" in review.followup.send.await_args.args[0]

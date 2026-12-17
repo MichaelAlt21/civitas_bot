@@ -1,5 +1,6 @@
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from alembic import command
@@ -52,14 +53,16 @@ async def test_election_upgrade_preserves_legacy_evidence_and_reserves_earliest_
         ),
         clock=lambda: now,
     )
-    president = await service.open_election(
-        guild, recorder, office=OfficeKind.PRESIDENT, candidate_user_ids=(candidate,),
-        reason="Initial presidential poll", idempotency_key="president",
-    )
-    parliament = await service.open_election(
-        guild, recorder, office=OfficeKind.PARLIAMENT, candidate_user_ids=(candidate,),
-        reason="Initial parliamentary poll", idempotency_key="parliament",
-    )
+    with monkeypatch.context() as legacy:
+        legacy.setattr(PostgresGovernmentRepository, "_freeze_programs", AsyncMock(return_value=None))
+        president = await service.open_election(
+            guild, recorder, office=OfficeKind.PRESIDENT, candidate_user_ids=(candidate,),
+            reason="Initial presidential poll", idempotency_key="president",
+        )
+        parliament = await service.open_election(
+            guild, recorder, office=OfficeKind.PARLIAMENT, candidate_user_ids=(candidate,),
+            reason="Initial parliamentary poll", idempotency_key="parliament",
+        )
     canonical = "https://poll.example.test/round?view=final"
     original = "https://POLL.EXAMPLE.TEST:0443/round/?view=final#details"
     protocol = dict(participants=2, tallies={candidate: 2}, reason="Record aggregate votes")
@@ -74,6 +77,7 @@ async def test_election_upgrade_preserves_legacy_evidence_and_reserves_earliest_
     now = parliament.closes_at
     with monkeypatch.context() as legacy:
         legacy.setattr(PostgresGovernmentRepository, "bind_poll_source", accept_legacy_source)
+        legacy.setattr(PostgresGovernmentRepository, "_ballot_links", AsyncMock(return_value={}))
         legacy.setattr(PostgresGovernmentRepository, "get_election_cancellation", no_legacy_cancellation)
         legacy.setattr(sql_government, "_effective_office_end", lambda: PublicOfficeRow.ends_at)
         await service.record_protocol(guild, recorder, parliament.id, source_url=original, **protocol)

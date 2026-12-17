@@ -34,6 +34,27 @@ _BASIS_POINTS = 10_000
 
 
 @dataclass(frozen=True, slots=True)
+class Campaign:
+    number: int
+    user_id: int
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class CampaignBoard:
+    office: OfficeKind
+    previous: int
+    seats: int
+    entries: tuple[Campaign, ...]
+    can_open: bool
+    checklist: tuple[str, ...] = ()
+    electorate: int = 0
+    minimum: int = 0
+    independent: int = 0
+    quorum: int = 0
+
+
+@dataclass(frozen=True, slots=True)
 class Ballot:
     id: int
     office: OfficeKind
@@ -41,12 +62,15 @@ class Ballot:
     quorum: int
     closes_at: datetime
     candidate_discord_user_ids: tuple[int, ...]
+    url: str | None = None
+    programs: tuple[Campaign, ...] = ()
 
 
 class GovernmentErrorReason(StrEnum):
     CITIZEN_NOT_VERIFIED = "citizen_not_verified"
     COMMISSIONER_REQUIRED = "commissioner_required"
     INVALID_OFFICE = "invalid_office"
+    CAMPAIGN_CHANGED = "campaign_changed"
     INVALID_CANDIDATES = "invalid_candidates"
     INSUFFICIENT_ELIGIBLE = "insufficient_eligible"
     INSUFFICIENT_COMMISSIONERS = "insufficient_commissioners"
@@ -167,6 +191,9 @@ class GovernmentRepository(WalletRepository, Protocol):
         """Bind a canonical source to this election or reject its use by another election."""
         ...
 
+    async def programs(self, guild_id: int, office: OfficeKind, election_id: int | None) -> tuple[Campaign, ...]: ...
+    async def change_program(self, actor: Citizen, office: OfficeKind, body: str | None) -> None: ...
+    async def save_link(self, election: Election, actor: Citizen, source: str, at: datetime) -> None: ...
     async def create_election(self, election: Election) -> Election | None: ...
 
     async def update_election(self, election: Election) -> None: ...
@@ -270,6 +297,79 @@ class GovernmentService:
         self._poll_hosts = frozenset(host.lower() for host in rules.poll_hosts)
         self._clock = clock
 
+    async def campaigns(self, guild_id, user_id, office: OfficeKind) -> CampaignBoard:
+        await self._authorize(guild_id, user_id)
+        async with self._unit_of_work() as repo:
+            actor = await self._verified(repo, user_id)
+            await repo.lock_election_cycle(actor.guild_id)
+            return await self._campaigns(repo, actor, office)
+
+    async def _campaigns(self, repo, actor, office):
+        if not isinstance(office, OfficeKind):
+            raise GovernmentError(GovernmentErrorReason.INVALID_OFFICE)
+        latest = await repo.get_latest_election(actor.guild_id, office)
+        if latest and latest.certified_at is None and not latest.is_cancelled:
+            raise GovernmentError(GovernmentErrorReason.ELECTION_IN_PROGRESS)
+        if latest and latest.is_political_crisis_open:
+            raise GovernmentError(GovernmentErrorReason.POLITICAL_CRISIS)
+        voters = {c.discord_user_id for c in await self._eligible_voters(repo, actor.guild_id)}
+        if actor.discord_user_id not in voters:
+            raise CitizenshipAccessError(AccessDeniedReason.NOT_ALLOWED)
+        entries = tuple(p for p in await repo.programs(actor.guild_id, office, None) if p.user_id in voters)
+        seats = 1 if office == OfficeKind.PRESIDENT else self._rules.parliament_seats
+        candidates = {p.user_id for p in entries}
+        previous = latest.id if latest else 0
+        if not self.is_commissioner(actor.discord_user_id):
+            return CampaignBoard(office, previous, seats, entries, False)
+        missing = []
+        if len(voters) < self._rules.min_eligible:
+            missing.append("voters")
+        if len(candidates) < seats:
+            missing.append("candidates")
+        if not self._has_independent_commission(voters - candidates):
+            missing.append("commission")
+        if actor.discord_user_id in candidates:
+            missing.append("conflict")
+        if latest and (latest.is_cancelled or (latest.failed and latest.retry_of_id is None)):
+            missing.append("previous")
+        if await repo.has_future_office_term(actor.guild_id, office, self._clock()):
+            missing.append("successor")
+        return CampaignBoard(office, previous, seats, entries, not missing, tuple(missing), len(voters),
+                             self._rules.min_eligible, len(self._commissioners & (voters - candidates)),
+                             self._quorum(len(voters)))
+
+    async def change_campaign(self, guild_id, user_id, board: CampaignBoard, body: str | None):
+        await self._authorize(guild_id, user_id)
+        if body is not None:
+            body = body.strip()
+            if not 1 <= len(body) <= 600 or "\0" in body:
+                raise GovernmentError(GovernmentErrorReason.INVALID_TEXT)
+        async with self._unit_of_work() as repo:
+            actor = await self._verified(repo, user_id)
+            await repo.lock_election_cycle(actor.guild_id)
+            current = await self._campaigns(repo, actor, board.office)
+            previous = next((p for p in board.entries if p.user_id == user_id), None)
+            if board.previous != current.previous or previous != next(
+                    (p for p in current.entries if p.user_id == user_id), None):
+                raise GovernmentError(GovernmentErrorReason.CAMPAIGN_CHANGED)
+            await repo.change_program(actor, board.office, body)
+
+    async def publish_ballot(self, guild_id, user_id, election_id, url):
+        async with self._commission_action(guild_id, user_id, election_id) as (repo, actor, election):
+            source = self._validate_source(url)
+            now = self._clock()
+            if (election.status != ElectionStatus.OPEN or election.is_cancelled
+                    or not election.opens_at <= now < election.closes_at):
+                raise GovernmentError(GovernmentErrorReason.INVALID_STATUS)
+            if election.ballot_url:
+                if election.ballot_url != source:
+                    raise GovernmentError(GovernmentErrorReason.INVALID_SOURCE)
+                return election
+            if not await repo.bind_poll_source(election.guild_id, election.id, source):
+                raise GovernmentError(GovernmentErrorReason.INVALID_SOURCE)
+            await repo.save_link(election, actor, source, now)
+            return replace(election, ballot_url=source)
+
     async def open_election(
         self,
         guild_id: int | None,
@@ -282,6 +382,7 @@ class GovernmentService:
         runoff_of_id: int | None = None,
         retry_of_id: int | None = None,
         replacement_of_id: int | None = None,
+        board: CampaignBoard | None = None,
     ) -> Election:
         await self._commissioner(guild_id, user_id)
         _validate_key(idempotency_key)
@@ -321,6 +422,10 @@ class GovernmentService:
                 raise GovernmentError(GovernmentErrorReason.ELECTION_IN_PROGRESS)
             # has_future_office_term locks the guild before reading the latest election.
             latest = await repository.get_latest_election(commissioner.guild_id, office)
+            if board is not None:
+                current = await self._campaigns(repository, commissioner, office)
+                if not current.can_open or current != board or candidates != {p.user_id for p in current.entries}:
+                    raise GovernmentError(GovernmentErrorReason.CAMPAIGN_CHANGED)
             if latest is not None and latest.is_political_crisis_open:
                 raise GovernmentError(GovernmentErrorReason.POLITICAL_CRISIS)
             if parent_id is None and latest is not None and latest.failed and not latest.opens_political_crisis:
@@ -407,6 +512,8 @@ class GovernmentService:
             if election.is_cancelled:
                 raise GovernmentError(GovernmentErrorReason.ELECTION_CANCELLED)
             source_key = self._validate_source(source_url)
+            if election.ballot_url is not None and election.ballot_url != source_key:
+                raise GovernmentError(GovernmentErrorReason.INVALID_SOURCE)
             if source_key.startswith("https://discord.com/channels/"):
                 source_url = source_key
             reason = _reason(reason)
@@ -745,14 +852,16 @@ class GovernmentService:
         async with self._unit_of_work() as repo:
             actor = await self._verified(repo, user_id)
             now = self._clock()
-            return tuple(
+            return tuple([
                 Ballot(e.id, e.office, e.seats, e.quorum, (e.extended_until or e.closes_at).astimezone(UTC),
-                       e.candidate_discord_user_ids)
+                       e.candidate_discord_user_ids, e.ballot_url,
+                       tuple(p for p in await repo.programs(actor.guild_id, e.office, e.id)
+                             if p.user_id in e.candidate_discord_user_ids))
                 for e in await repo.list_unfinished_elections(actor.guild_id)
                 if actor.id in e.eligible_citizen_ids and not e.is_cancelled
                 and e.status in _VOTING
                 and e.opens_at <= now < (e.extended_until or e.closes_at)
-            )
+            ])
 
     async def list_unfinished_elections(self, guild_id: int | None, user_id: int) -> tuple[Election, ...]:
         await self._commissioner(guild_id, user_id)
@@ -776,13 +885,30 @@ class GovernmentService:
             return election
         if cancellation.confirmed_at is None:
             return replace(election, cancellation=None)
-        return replace(election, protocol=None, cancellation=replace(cancellation, confirmation_reason=None))
+        return replace(election, protocol=None, ballot_url=None,
+                       cancellation=replace(cancellation, confirmation_reason=None))
 
     async def get_election(self, guild_id: int | None, user_id: int, election_id: int) -> Election:
         await self._commissioner(guild_id, user_id)
         async with self._unit_of_work() as repository:
             actor = await self._verified(repository, user_id)
             return await self._election(repository, actor.guild_id, election_id)
+
+    async def independent_review(self, guild_id, user_id, record: Election) -> frozenset[str]:
+        """Controls for second signatures. The corresponding writes recheck after locking."""
+        await self._commissioner(guild_id, user_id)
+        async with self._unit_of_work() as repo:
+            actor = await self._verified(repo, user_id)
+            if actor.guild_id != record.guild_id or actor.id in record.candidate_citizen_ids:
+                return frozenset()
+            allowed = set()
+            if record.protocol and record.protocol.recorded_by_citizen_id != actor.id:
+                allowed.add("certify")
+            if record.cancellation and record.cancellation.proposed_by_citizen_id != actor.id:
+                allowed.add("cancel")
+            if record.crisis_resolution and record.crisis_resolution.proposed_by_citizen_id != actor.id:
+                allowed.add("crisis")
+            return frozenset(allowed)
 
     async def list_voter_snapshot(self, guild_id: int | None, user_id: int, election_id: int) -> tuple[int, ...]:
         await self._commissioner(guild_id, user_id)

@@ -9,7 +9,7 @@ from discord import app_commands
 
 from civitas.app.agenda import Agenda, AgendaService
 
-from .agenda import PAGE_SIZE, PANELS, ROUTES, describe, diagnostics, label
+from .agenda import PAGE_SIZE, PANELS, QUEUES, ROUTES, describe, diagnostics, label
 from .city_art import atlas
 from .controls import Actions, confirm_action
 from .graphics import artwork, cards_enabled
@@ -31,7 +31,7 @@ SECTIONS = {
     "home": ("menu.home", "🏛️", tuple(_DISTRICTS)),
     "city": ("city.title", "🌆", ("city projects", "city towers", "city history", "city paper", "city chronicle",
                                  "city capsules")),
-    "citizen": ("menu.hub", "🪪", ("profile", "citizen register", "help")),
+    "citizen": ("menu.hub", "🪪", ("profile", "citizen register", "help", "assets homes")),
     "wallet": ("guide.wallet", "💳", ("wallet balance", "wallet transfer", "wallet history")),
     "jobs": ("guide.jobs", "💼", ("jobs list", "jobs careers", "work list", "work mine")),
     "market": ("guide.market", "🏢", ("company info", "market list", "market order", "assets catalog", "assets mine", "assets resale")),
@@ -42,12 +42,19 @@ SECTIONS = {
     "commission": ("menu.commission", "🗳️", ("election commission active", "election results")),
     "staff": ("menu.staff", "⚙️", ("jobs staff review", "admin admission list", "admin setup status")),
 }
+_CABINETS = {
+    "president": ("decree register", "contracts create", "treasury budget", "city projects",
+                  "contracts list", "treasury report"),
+    "senator": ("law register", "treasury budget", "contracts list", "city projects", "law list", "decree list"),
+}
 _SHORT = {
+    "treasury budget": "desk.budget", "contracts create": "desk.contract",
     "city projects": "ui.projects", "city paper": "ui.paper",
     "city towers": "ui.towers", "city history": "ui.history_lane",
     "city chronicle": "ui.chronicle",
     "city capsules": "ui.capsules",
     "assets resale": "ui.resale",
+    "assets homes": "home.title",
     "profile": "ui.profile", "citizen register": "start.register_button", "help": "guide.title",
     "wallet balance": "ui.balance", "wallet history": "ui.history", "wallet transfer": "menu.transfer",
     "jobs careers": "ui.careers", "jobs list": "ui.jobs", "work list": "ui.work", "work mine": "ui.work_mine", "company info": "menu.company",
@@ -73,6 +80,7 @@ _GROUPS = {
 }
 _CONFIRM = {"citizen register", "election commission open_impeachment"}
 _BROWSE = {
+    "assets homes",
     "city towers", "city history", "assets catalog", "assets mine", "assets resale",
     "jobs list", "work list", "work mine", "market list", "market order", "company info",
     "court case list", "law list", "decree list", "contracts list",
@@ -108,6 +116,7 @@ class MainMenu(Actions):
         self.tree, self.scope, self.service = tree, scope, service
         self.staff = staff
         self.section = "home"
+        self.focus = None
         self.page = 0
         self.unavailable = False
         self._navigation = asyncio.Lock()
@@ -140,7 +149,8 @@ class MainMenu(Actions):
             commands = {name: self.commands[name] for name in names if name in self.commands}
             if commands:
                 self.groups[role] = commands
-                self.sections[role] = (f"desk.{role}", icon, tuple(name for name in commands if name in _SHORT)[:3])
+                shortcuts = tuple(name for name in _CABINETS.get(role, commands) if name in commands and name in _SHORT)
+                self.sections[role] = (f"desk.{role}", icon, shortcuts[:6 if role in _CABINETS else 3])
         self.notices = tuple(n for n in agenda.items if ROUTES[n.kind][0] in self.commands)
         if agenda.registered:
             self.sections["inbox"] = ("desk.inbox", "🔔", ())
@@ -153,7 +163,12 @@ class MainMenu(Actions):
             if name in self.commands
         }
 
-    async def reload(self, interaction, section, page=0):
+    def _queued(self, focus):
+        if not focus:
+            return self.notices
+        return tuple(n for n in self.notices if n.kind in QUEUES[focus])
+
+    async def reload(self, interaction, section, page=0, focus=None):
         self.unavailable = False
         if self.service:
             try:
@@ -164,15 +179,16 @@ class MainMenu(Actions):
                 self.unavailable = True
             self._populate(interaction, data)
         self.section = section if section in self.sections else "home"
-        self.page = max(0, min(page, (len(self.notices) - 1) // PAGE_SIZE))
+        self.focus = focus if self.section == "inbox" and focus in QUEUES and focus in self.sections else None
+        self.page = max(0, min(page, (len(self._queued(self.focus)) - 1) // PAGE_SIZE))
 
-    async def _navigate(self, click, *, section, page=0):
+    async def _navigate(self, click, *, section, page=0, focus=None):
         if not await self.interaction_check(click):
             return
         await click.response.defer()
         # Keep the rendered attachment, menu controls and active section together.
         async with self._navigation:
-            await self.reload(click, section, page)
+            await self.reload(click, section, page, focus)
             await self.update_message(click)
 
     async def update_message(self, interaction):
@@ -183,9 +199,18 @@ class MainMenu(Actions):
 
     def _inbox(self, embed):
         start = self.page * PAGE_SIZE
-        items = self.notices[start:start + PAGE_SIZE]
+        focus = self.focus
+        notices = self._queued(focus)
+        items = notices[start:start + PAGE_SIZE]
+        if focus:
+            embed.title = message(self.locale, "queue." + focus)
+            self.button("desk.inbox", partial(self._navigate, section="inbox"), row=3)
+        else:
+            for key in QUEUES:
+                if key in self.sections and self._queued(key):
+                    self.button("queue." + key, partial(self._navigate, section="inbox", focus=key), row=3)
         embed.description = describe(self.locale, items)
-        pages = max(1, (len(self.notices) + PAGE_SIZE - 1) // PAGE_SIZE)
+        pages = max(1, (len(notices) + PAGE_SIZE - 1) // PAGE_SIZE)
         embed.title += f"  ·  {self.page + 1}/{pages}"
         if not items:
             return
@@ -205,14 +230,26 @@ class MainMenu(Actions):
                 await click.response.send_message(message(click.locale, "menu.expired"), ephemeral=True)
                 return
             click.extras["agenda_page"] = page
-            await self.commands[name].callback(click, **{argument: item.reference})
+            click.extras["agenda_focus"] = focus
+            command = self.commands[name]
+            values = {argument: item.reference}
+            if item.kind.startswith("replace_"):
+                async def nominate(request, **kwargs):
+                    request.extras.update(agenda_page=page, agenda_focus=focus)
+                    await command.callback(request, **kwargs)
+                await click.response.send_modal(CommandForm(click, command, nominate, bound=values))
+                return
+            if item.kind.startswith("sign_"):
+                role = item.kind.removeprefix("sign_").upper()
+                values["role"] = app_commands.Choice(name=role, value=role)
+            await command.callback(click, **values)
 
         picker.callback = open_item
         self.add_item(picker)
         if page:
-            self.button("guide.previous", partial(self._navigate, section="inbox", page=page - 1))
+            self.button("guide.previous", partial(self._navigate, section="inbox", page=page - 1, focus=focus))
         if page + 1 < pages:
-            self.button("guide.next", partial(self._navigate, section="inbox", page=page + 1))
+            self.button("guide.next", partial(self._navigate, section="inbox", page=page + 1, focus=focus))
 
     async def _launch(self, interaction, *, name, shortcut=False):
         origin, page = self.section, self.page
@@ -238,7 +275,8 @@ class MainMenu(Actions):
             await confirm_action(interaction, prompt, run)
         elif command.parameters and (any(p.required for p in command.parameters)
                                      or not (shortcut or name in _BROWSE)):
-            await interaction.response.send_modal(CommandForm(interaction, command, run))
+            bound = {"correction_case_id": None} if shortcut and name in ("law register", "decree register") else {}
+            await interaction.response.send_modal(CommandForm(interaction, command, run, bound=bound))
         else:
             await run(interaction)
 
@@ -299,6 +337,13 @@ class MainMenu(Actions):
                 loc, "office.until", date=discord.utils.format_dt(term.ends_at, "f"),
                 relative=discord.utils.format_dt(term.ends_at, "R"),
             )
+        if self.section in _CABINETS:
+            relevant = self._queued(self.section)
+            embed.description += f"\n\n**{message(loc, 'desk.inbox')} · {len(relevant)}**\n{describe(loc, relevant[:3])}"
+        if self.section in ("home", "government"):
+            for office, url in self.agenda.poll_links[:2]:
+                label = message(loc, f"government.office.{office.value.lower()}")
+                self.add_item(discord.ui.Button(label=f"{message(loc, 'campaign.vote')} · {label}", url=url, row=4))
         sections = discord.ui.Select(row=0, placeholder=message(loc, "guide.choose"), options=[
             discord.SelectOption(label=message(loc, label), value=name, emoji=emoji, default=self.section == name)
             for name, (label, emoji, _) in self.sections.items()
@@ -314,11 +359,11 @@ class MainMenu(Actions):
         if self.section != "home":
             self.button("ui.home", partial(self._navigate, section="home"))
         if self.service:
-            self.button("ui.refresh", partial(self._navigate, section=self.section, page=self.page))
+            self.button("ui.refresh", partial(self._navigate, section=self.section, page=self.page, focus=self.focus))
         if self.section == "inbox":
             self._inbox(embed)
             if "wallet receipts" in self.commands:
-                self.button("desk.receipts", partial(self._launch, name="wallet receipts"))
+                self.button("desk.receipts", partial(self._launch, name="wallet receipts"), row=4)
             return embed
         if self.section == "diagnostics":
             embed.description = diagnostics(loc, self.agenda.diagnostics)
@@ -329,6 +374,13 @@ class MainMenu(Actions):
         if self.agenda.registered:
             count = len(self.notices)
             self.button("desk.inbox", partial(self._navigate, section="inbox"), style=discord.ButtonStyle.primary)
+            focus = "case" if self.section in ("judge", "prosecutor") else self.section
+            if focus in QUEUES:
+                self.button("queue." + focus, partial(self._navigate, section="inbox", focus=focus))
+            if self.section in _CABINETS and "court case returns" in self.commands:
+                kind = "DECREE" if self.section == "president" else "LAW"
+                self.button("queue.returns", partial(self.commands["court case returns"].callback,
+                                                    act_kind=app_commands.Choice(name=kind, value=kind)))
             if self.section == "home":
                 embed.description = f"**{message(loc, 'desk.inbox')}  ·  {count}**\n{describe(loc, self.notices[:3])}"
                 for office, closes in self.agenda.voting:
@@ -379,14 +431,14 @@ class MainMenu(Actions):
         return embed
 
 
-async def show_menu(interaction, tree, scope, staff, service=None, *, section="home", page=0):
+async def show_menu(interaction, tree, scope, staff, service=None, *, section="home", page=0, focus=None):
     if interaction.guild_id != scope.id:
         await interaction.response.send_message(message(interaction.locale, "access.wrong_guild"), ephemeral=True)
         return
     view = MainMenu(interaction, tree, scope, staff, service)
     if service:
         await interaction.response.defer(ephemeral=True, thinking=True)
-        await view.reload(interaction, section, page)
+        await view.reload(interaction, section, page, focus)
         await view.update_message(interaction)
         return
     payload = await view.presentation(interaction, view.render())

@@ -10,6 +10,7 @@ from typing import Protocol
 from civitas.app.authorization import Authorizer, as_async_authorizer
 from civitas.app.citizens import AccessDeniedReason, CitizenshipAccessError, is_discord_id
 from civitas.app.market import MarketRepository
+from civitas.app.residences import ResidenceService
 from civitas.app.wallet import WalletFunding
 from civitas.domain.assets import (
     Asset, AssetKind, AssetPurchase, AssetQuote, AssetResale, AssetResaleQuote, AssetResaleStatus, AssetStatus,
@@ -174,6 +175,7 @@ class AssetService:
         self._unit_of_work = unit_of_work
         self._guild_id = guild_id
         self._authorize = as_async_authorizer(authorize)
+        self.homes = ResidenceService(unit_of_work, guild_id, self._authorize, use_persisted_admission)
         self._staff_user_ids = frozenset(staff_ids)
         self._use_persisted_admission = use_persisted_admission
         self._funding = funding

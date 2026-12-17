@@ -169,7 +169,13 @@ class CommandForm(discord.ui.Modal):
             await self.run(click, **values)
 
         name = self.command.qualified_name
-        if name in {"admin setup role", "admin setup report_channel"} and not (values.get("role") or values.get("channel")):
+        if name == "court appeal open":
+            prompt = message(interaction.locale, "appeal.check_link", id=values["case_id"],
+                             link=discord.utils.escape_markdown(values["source_url"]))
+            await confirm_action(interaction, prompt, dispatch)
+        elif name == "court appeal record":
+            await confirm_action(interaction, message(interaction.locale, "appeal.verify", **values), dispatch)
+        elif name in {"admin setup role", "admin setup report_channel"} and not (values.get("role") or values.get("channel")):
             await confirm_action(interaction, self.label + "\n" + message(interaction.locale, "menu.clear"), dispatch)
         else:
             await dispatch(interaction)

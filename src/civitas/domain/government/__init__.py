@@ -87,6 +87,7 @@ class Election:
     crisis_resolution: CrisisResolution | None = None
     replacement_of_id: int | None = None
     cancellation: ElectionCancellation | None = None
+    ballot_url: str | None = None
 
     @property
     def is_cancelled(self) -> bool:

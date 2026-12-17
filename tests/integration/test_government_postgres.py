@@ -91,6 +91,47 @@ async def _certify(service: GovernmentService, election: Election, actor: int = 
     return await service.certify_election(GUILD, actor, election.id, reason="Independent poll verification")
 
 
+async def test_voluntary_programs_freeze_and_published_poll_is_bound(pg_engine):
+    _, service, clock = await _setup(pg_engine)
+    office = OfficeKind.PRESIDENT
+    initial = await service.campaigns(GUILD, WINNER, office)
+    await service.change_campaign(GUILD, WINNER, initial, "Public transit")
+    with pytest.raises(GovernmentError, match=GovernmentErrorReason.CAMPAIGN_CHANGED):
+        await service.change_campaign(GUILD, WINNER, initial, "Stale edit")
+    first = await service.campaigns(GUILD, RECORDER, office)
+    assert first.can_open
+    assert not first.checklist and first.independent >= 2 and first.electorate >= first.minimum
+    assert not initial.minimum and not initial.can_open
+    await service.change_campaign(GUILD, RUNNER_UP, initial, "City park")
+    args = dict(office=office, candidate_user_ids=(WINNER, RUNNER_UP), reason="Public programs",
+                idempotency_key="campaign")
+    with pytest.raises(GovernmentError, match=GovernmentErrorReason.CAMPAIGN_CHANGED):
+        await service.open_election(GUILD, RECORDER, board=first, **args)
+    board = await service.campaigns(GUILD, RECORDER, office)
+    vote = await service.open_election(GUILD, RECORDER, board=board, **args)
+    with pytest.raises(GovernmentError, match=GovernmentErrorReason.ELECTION_IN_PROGRESS):
+        await service.change_campaign(GUILD, WINNER, board, None)
+    with pytest.raises(GovernmentError, match=GovernmentErrorReason.COMMISSIONER_REQUIRED):
+        await service.publish_ballot(GUILD, ORDINARY, vote.id, SOURCE)
+    with pytest.raises(GovernmentError, match=GovernmentErrorReason.INVALID_SOURCE):
+        await service.publish_ballot(GUILD, RECORDER, vote.id, "https://discord.com/channels/1/2/3")
+    await service.publish_ballot(GUILD, RECORDER, vote.id, SOURCE)
+    await service.publish_ballot(GUILD, REVIEWER, vote.id, SOURCE)
+    with pytest.raises(GovernmentError, match=GovernmentErrorReason.INVALID_SOURCE):
+        await service.publish_ballot(GUILD, REVIEWER, vote.id, SOURCE+"2")
+    ballot, = await service.ballots(GUILD, ORDINARY)
+    assert ballot.url == SOURCE and ballot.programs == board.entries
+    clock.now = vote.closes_at
+    with pytest.raises(GovernmentError, match=GovernmentErrorReason.INVALID_SOURCE):
+        await _record(service, vote, {WINNER: 2, RUNNER_UP: 1}, source_url=SOURCE+"2")
+    await _record(service, vote, {WINNER: 2, RUNNER_UP: 1})
+    pending = await service.get_election(GUILD, REVIEWER, vote.id)
+    assert "certify" in await service.independent_review(GUILD, REVIEWER, pending)
+    assert "certify" not in await service.independent_review(GUILD, RECORDER, pending)
+    await _certify(service, vote)
+    assert not (await service.campaigns(GUILD, WINNER, office)).entries
+
+
 async def test_ballots_use_saved_electorate_and_deadline(pg_engine):
     uow, government, clock = await _setup(pg_engine)
     election = await _open(government, key="ballot")
@@ -141,6 +182,9 @@ async def test_certified_mandates_gate_treasury_and_expiry(pg_engine: AsyncEngin
     with pytest.raises(TreasuryError, match=TreasuryErrorReason.INITIATOR_REQUIRED):
         await treasury.propose_contract(GUILD, RECORDER, **proposal)
     contract = await treasury.propose_contract(GUILD, WINNER, **proposal)
+    assert not await treasury.can_review(GUILD, WINNER, contract)
+    assert not await treasury.can_review(GUILD, ORDINARY, contract)
+    assert await treasury.can_review(GUILD, RUNNER_UP, contract)
     with pytest.raises(TreasuryError, match=TreasuryErrorReason.APPROVER_REQUIRED):
         await treasury.activate_budget(GUILD, WINNER, reason="President cannot approve")
     await treasury.activate_budget(GUILD, RUNNER_UP, reason="Approve state contracts")
@@ -648,8 +692,9 @@ async def test_cancelled_retry_is_replaced_in_same_slot_with_public_reason(pg_en
     await _record(service, initial, {WINNER: 2, RUNNER_UP: 2})
     await _certify(service, initial)
     retry = await _open(service, key="retry", runoff_of_id=initial.id)
-    clock.now = retry.closes_at
     retry_source = f"{SOURCE}-retry"
+    await service.publish_ballot(GUILD, RECORDER, retry.id, retry_source)
+    clock.now = retry.closes_at
     await _record(service, retry, {WINNER: 2, RUNNER_UP: 1}, source_url=retry_source)
     with pytest.raises(GovernmentError, match=GovernmentErrorReason.CANCELLATION_NOT_PROPOSED):
         await service.confirm_election_cancellation(GUILD, REVIEWER, retry.id, reason="No proposal")
@@ -672,6 +717,7 @@ async def test_cancelled_retry_is_replaced_in_same_slot_with_public_reason(pg_en
     assert cancellation.confirmed_at is not None
     public = await service.get_public_result(GUILD, ORDINARY, retry.id)
     assert public.is_cancelled and not public.opens_political_crisis
+    assert public.ballot_url is None
     assert public.protocol is None and public.cancellation.public_reason == "External poll lost"
     assert public.cancellation.confirmation_reason is None
     assert public in await service.list_results(GUILD, ORDINARY)

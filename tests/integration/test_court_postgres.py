@@ -1000,6 +1000,9 @@ async def test_decree_returns_to_president_and_does_not_suspend_law_with_same_co
     assert decision.act_kind is ActKind.DECREE and decision.revision_id == decree.id
     assert await cases.list_returns(GUILD, ActKind.DECREE) == (decision,)
     assert not await cases.list_returns(GUILD, ActKind.LAW)
+    assert await cases.correction_code(GUILD, PRESIDENT, decision) == decree.code
+    assert await cases.correction_code(GUILD, DEPUTY_1, decision) is None
+    assert not await decrees.can_confirm(GUILD, DEPUTY_2, old_draft)
     assert not await decrees.list_effective(GUILD)
     with pytest.raises(LawError, match=LawErrorReason.CORRECTION_CASE_REQUIRED):
         await decrees.confirm(GUILD, DEPUTY_2, old_draft.id)
@@ -1027,11 +1030,14 @@ async def test_decree_returns_to_president_and_does_not_suspend_law_with_same_co
             "correction_case_id": filed.id,
         }),
     )
+    assert await decrees.can_confirm(GUILD, DEPUTY_2, correction)
+    assert not await decrees.can_confirm(GUILD, PRESIDENT, correction)
     corrected = await decrees.confirm(GUILD, DEPUTY_2, correction.id)
     assert corrected.correction_case_id == filed.id
     assert not await decrees.list_effective(GUILD)
     clock.now = effective_at
     assert await decrees.show(GUILD, decree.code) == corrected
+    assert await cases.correction_code(GUILD, PRESIDENT, decision) is None
     with pytest.raises(LawError, match=LawErrorReason.REVISION_NOT_FOUND):
         await decrees.show(GUILD, decree.code, at=suspended_at.isoformat())
     assert await cases.list_returns(GUILD, ActKind.DECREE) == (decision,)

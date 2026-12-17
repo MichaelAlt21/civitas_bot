@@ -126,6 +126,13 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
+async def reviewable_revision(repo: LawRepository, revision: LawRevision, now: datetime) -> bool:
+    required = await repo.required_correction_cases(revision, at=now)
+    return (not required or revision.correction_case_id in required) and not await repo.has_confirmed_law_slot(
+        revision.guild_id, revision.code, revision.effective_at, act_kind=revision.act_kind,
+    )
+
+
 class LawService:
     def __init__(
         self, unit_of_work: Callable[[], AbstractAsyncContextManager[LawRepository]], *,
@@ -179,6 +186,18 @@ class LawService:
             if correction_case_id is None and required_cases:
                 raise LawError(LawErrorReason.CORRECTION_CASE_REQUIRED)
             return await repository.add_law_revision(draft, idempotency_key)
+
+    async def can_confirm(self, guild_id: int | None, user_id: int, revision: LawRevision) -> bool:
+        self._require_guild(guild_id)
+        if revision.confirmed_at or revision.act_kind != self._act_kind:
+            return False
+        async with self._unit_of_work() as repo:
+            actor = await self._eligible_actor(repo, user_id)
+            now = self._clock()
+            if (not actor or actor.guild_id != revision.guild_id or actor.id == revision.proposer_citizen_id
+                    or not await repo.has_active_office(actor.guild_id, actor.id, OfficeKind.PARLIAMENT, now)):
+                return False
+            return await reviewable_revision(repo, revision, now)
 
     async def confirm(self, guild_id: int | None, user_id: int, revision_id: int) -> LawRevision:
         self._require_guild(guild_id)

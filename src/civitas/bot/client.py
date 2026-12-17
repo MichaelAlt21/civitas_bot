@@ -244,7 +244,8 @@ class CivitasBot(discord.Client):
                     reply += f"\n{message(locale, 'art.term')}  ·  {discord.utils.format_dt(term.ends_at, 'R')}\n"
                     reply += proportion_bar(max(0, min(elapsed, duration)), duration)
             for root, name, key in (("wallet", "history", "ui.history"), ("company", "info", "menu.company"),
-                                    ("assets", "mine", "ui.owned"), ("jobs", "list", "ui.jobs")):
+                                    ("assets", "mine", "ui.owned"), ("assets", "homes", "home.title"),
+                                    ("jobs", "list", "ui.jobs")):
                 group = self.tree.get_command(root, guild=self.guild_scope)
                 if group and group.get_command(name):
                     view.button(key, group.get_command(name).callback)

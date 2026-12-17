@@ -1,13 +1,15 @@
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
-from sqlalchemy import func, insert, or_, select, update
+from sqlalchemy import func, insert, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
 
+from civitas.app.government import Campaign
 from civitas.domain.citizens import Citizen, CitizenStatus
 from civitas.domain.government import (
     CandidateTally, CrisisResolution, Election, ElectionCancellation, ElectionProtocol, ElectionStatus, Impeachment, OfficeKind,
@@ -152,7 +154,47 @@ class PostgresGovernmentRepository(PostgresPrivateJobRepository):
         ):
             resolution = await self.get_crisis_resolution(row.guild_id, row.id)
         cancellation = None if certificate is not None else await self.get_election_cancellation(row.guild_id, row.id)
-        return _election(row, evidence, certificate, resolution, cancellation)
+        record = _election(row, evidence, certificate, resolution, cancellation)
+        if row.status in (ElectionStatus.OPEN, ElectionStatus.EXTENDED):
+            links = await self._ballot_links(row.guild_id, [row.id])
+            return replace(record, ballot_url=links.get(row.id))
+        return record
+
+    async def _ballot_links(self, guild_id: int, ids: list[int]) -> dict[int, str]:
+        if not ids:
+            return {}
+        rows = await self._session.execute(text("""
+            SELECT election_id, source_url FROM election_links
+            WHERE guild_id=:guild AND election_id=ANY(:ids)
+        """), {"guild": guild_id, "ids": ids})
+        return dict(rows.all())
+
+    async def programs(self, guild_id, office, election_id):
+        rows = await self._session.execute(text("""
+            SELECT p.id, c.discord_user_id, p.program FROM campaign_programs p
+            JOIN citizens c ON c.id=p.citizen_id AND c.guild_id=p.guild_id
+            WHERE p.guild_id=:guild AND p.office=:office AND p.election_id IS NOT DISTINCT FROM :election
+            ORDER BY p.citizen_id
+        """), {"guild": guild_id, "office": office.value, "election": election_id})
+        return tuple(Campaign(n, int(user), body) for n, user, body in rows)
+
+    async def change_program(self, actor, office, body):
+        params = {"guild": actor.guild_id, "office": office.value, "citizen": actor.id}
+        await self._session.execute(text("""
+            DELETE FROM campaign_programs WHERE guild_id=:guild AND office=:office
+            AND citizen_id=:citizen AND election_id IS NULL
+        """), params)
+        if body is not None:
+            await self._session.execute(text("""
+                INSERT INTO campaign_programs (guild_id, office, citizen_id, program)
+                VALUES (:guild, :office, :citizen, :body)
+            """), params | {"body": body})
+
+    async def save_link(self, election, actor, source, at):
+        await self._session.execute(text("""
+            INSERT INTO election_links(guild_id,election_id,actor_id,source_url,published_at)
+            VALUES (:guild,:election,:actor,:source,:at)
+        """), {"guild": election.guild_id, "election": election.id, "actor": actor.id, "source": source, "at": at})
 
     async def _get_election(
         self, guild_id: int, criterion: ColumnElement[bool], *, lock: bool = False
@@ -336,7 +378,16 @@ class PostgresGovernmentRepository(PostgresPrivateJobRepository):
                 extension_hours=election.extension_hours,
             ).on_conflict_do_nothing().returning(ElectionRow)
         )
-        return _election(row, None, None) if row is not None else None
+        if row is None:
+            return None
+        await self._freeze_programs(row)
+        return _election(row, None, None)
+
+    async def _freeze_programs(self, row: ElectionRow) -> None:
+        await self._session.execute(text("""
+            UPDATE campaign_programs SET election_id=:number WHERE guild_id=:guild
+            AND office=:office AND election_id IS NULL
+        """), {"guild": row.guild_id, "office": row.office, "number": row.id})
 
     async def update_election(self, election: Election) -> None:
         row = (
@@ -544,7 +595,9 @@ class PostgresGovernmentRepository(PostgresPrivateJobRepository):
             .where(ElectionRow.guild_id == guild_id, ElectionCertificationRow.election_id.is_(None), ~ElectionRow.cancelled)
             .order_by(ElectionRow.opens_at.desc(), ElectionRow.id.desc()).limit(10)
         )
-        return tuple(_election(row, None, None) for row in rows)
+        records = rows.all()
+        links = await self._ballot_links(guild_id, [row.id for row in records])
+        return tuple(replace(_election(row, None, None), ballot_url=links.get(row.id)) for row in records)
 
 
 class PostgresGovernmentUnitOfWork:

@@ -11,10 +11,11 @@ from .graphics import GOLD, ICE, MINT, NAVY, RULE, WHITE, WIDTH, _Print
 from .landmarks import marina
 from .lighting import heavens, sky
 from .localization import message
+from .residence_art import draw_piece
 from .waterfront import _observatory
 
 
-def property_card(locale, kind, number, name, price):
+def property_card(locale, kind, number, name, price, art=None):
     phase = {
         AssetKind.HOUSING: "evening", AssetKind.TRANSPORT: "day", AssetKind.OFFICE: "night",
         AssetKind.TOOLS: "morning", AssetKind.EQUIPMENT: "night",
@@ -29,7 +30,12 @@ def property_card(locale, kind, number, name, price):
         for y in range(211-h, 189, 14):
             p.box(GOLD if i%2 else ICE, i*21+10, y, 5, 6)
     p.box(NAVY, 0, 192, 370, 54)
-    if kind == AssetKind.TRANSPORT:
+    if art:
+        p.box(NAVY, 0, 0, 365, height)
+        for radius, color in ((95, RULE), (90, GOLD), (88, "#1D3D50")):
+            p.oval(color, 182, 101, radius, radius)
+        draw_piece(p, art, 182, 170, 1.34)
+    elif kind == AssetKind.TRANSPORT:
         p.box("#195677", 0, 144, 370, 55)
         marina(p, 180)
     elif kind == AssetKind.OFFICE:

@@ -15,6 +15,7 @@ from civitas.domain.treasury import ContractBudget, ContractStatus, StateContrac
 
 from .confirmation import OperationConfirmation, OperationResult
 from .controls import Actions, Field
+from .menu_forms import form_button
 from .localization import command_description, message
 from .responses import send_private_lines, via_menu
 
@@ -121,7 +122,10 @@ def add_treasury_commands(
         async with _treasury_response(interaction):
             current = await treasury_service.current_budget(interaction.guild_id, interaction.user.id)
             if current is None:
-                await send_private_lines(interaction, message(locale, "treasury.budget.none"))
+                panel = Actions(interaction)
+                if await treasury_service.can_review(interaction.guild_id, interaction.user.id):
+                    form_button(panel, "desk.activate", approve_budget)
+                await send_private_lines(interaction, message(locale, "treasury.budget.none"), view=panel)
                 return
             await send_private_lines(interaction, *_budget_rows(locale, current, currency_symbol))
 
@@ -193,9 +197,11 @@ def add_treasury_commands(
                 recipient = contract.recipient_discord_user_id == user_id
                 if contract.status == ContractStatus.RESERVED and recipient:
                     view.form("ui.submit", submit.callback, contract.id, Field("ui.proof", 500, paragraph=True))
-                if contract.status == ContractStatus.PROPOSED and not recipient:
+                review = (not recipient and contract.status in (ContractStatus.PROPOSED, ContractStatus.SUBMITTED)
+                          and await treasury_service.can_review(guild_id, user_id, contract))
+                if contract.status == ContractStatus.PROPOSED and review:
                     view.form("ui.reserve", reserve.callback, contract.id, Field("ui.reason"))
-                if contract.status == ContractStatus.SUBMITTED and not recipient:
+                if contract.status == ContractStatus.SUBMITTED and review:
                     view.form("ui.pay", accept.callback, contract.id, Field("ui.reason"))
                 view.button("ui.contracts", list_contracts.callback)
                 await send_private_lines(interaction, *_contract_details(locale, contract, currency_symbol), view=view)

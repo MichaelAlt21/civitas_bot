@@ -43,7 +43,7 @@ def navigation(interaction, view=None):
 
                 client = click.client
                 await show_menu(click, client.tree, client.guild_scope, client.guide_staff, client.agenda_service,
-                                section=section, page=page or 0)
+                                  section=section, page=page or 0, focus=extras.get("agenda_focus"))
 
             key = "desk.back" if section == "inbox" else "desk.section"
             back_button = discord.ui.Button(label=message(interaction.locale, key), emoji="↩️", row=2)

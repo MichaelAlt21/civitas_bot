@@ -105,7 +105,22 @@ docker compose @civitas stop
 docker compose @civitas up -d bot
 ```
 
-При обновлении кода повторите шаг 3 со сборкой. Не используйте `down -v` и не удаляйте том `db_data`, если хотите сохранить игру.
+## Как обновить бота
+
+1. В прежней папке проекта задайте `$settings` из шага 2 и `$project`, `$civitas` из шага 3, если открыли новое окно PowerShell.
+2. [Остановите бота и сохраните резервную копию](#резервная-копия). После проверки архива обновите файлы проекта, сохранив локальные настройки.
+3. Выполните команды ниже по одной. При ошибке остановитесь. Не удаляйте том `db_data` и не выполняйте `down -v`.
+
+```powershell
+docker compose @civitas config --quiet
+docker compose @civitas run --build --rm --no-deps bot python -m civitas --check-config
+docker compose @civitas run --rm bot alembic upgrade head
+docker compose @civitas up -d bot
+docker compose @civitas ps
+docker compose @civitas logs --tail 50 bot
+```
+
+Когда бот подключится, откройте `/menu` и проверьте прежний профиль.
 
 ## Резервная копия
 

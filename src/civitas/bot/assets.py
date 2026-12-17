@@ -18,8 +18,9 @@ from .controls import Actions, Field, Form
 from .graphics import document
 from .menu_forms import form_button
 from .localization import command_description, message
-from .property_library import PROPERTIES, listing_name, localized
+from .property_library import PROPERTIES, listing_name, localized, piece_art
 from .property_art import property_card
+from .residences import add_residences
 from .responses import send_private_lines, via_menu
 
 _ASSET_ERRORS = (CitizenshipAccessError, AssetError, LedgerError)
@@ -127,6 +128,7 @@ def add_asset_commands(
     staff = app_commands.Group(name="staff", description=command_description("assets.staff"))
     assets.add_command(staff)
     tree.add_command(assets, guild=guild_scope)
+    homes = add_residences(assets, asset_service)
 
     async def templates(click):
         await click.response.defer(ephemeral=True, thinking=True)
@@ -173,7 +175,8 @@ def add_asset_commands(
 
         view = Actions(click)
         view.select("assets.pick_template", (
-            (i, message(click.locale, f"assets.kind.{item.kind.value}") + " · " + item.copy(click.locale)[0])
+            (i, message(click.locale, "home.collection" if item.art else f"assets.kind.{item.kind.value}")
+             + " · " + item.copy(click.locale)[0])
             for i, item in enumerate(PROPERTIES)
         ), choose, descriptions={i: item.copy(click.locale)[1] for i, item in enumerate(PROPERTIES)})
         view.button("ui.catalog", catalog.callback)
@@ -191,7 +194,8 @@ def add_asset_commands(
         locale = interaction.locale
         async with _asset_response(interaction):
             if asset_id is not None:
-                asset = localized(await asset_service.asset_info(interaction.guild_id, interaction.user.id, asset_id), locale)
+                original = await asset_service.asset_info(interaction.guild_id, interaction.user.id, asset_id)
+                asset = localized(original, locale)
                 companies = await asset_service.buyer_companies(interaction.guild_id, interaction.user.id)
                 view = Actions(interaction)
                 view.button("ui.buy", partial(buy.callback, asset_id=asset.id), style=discord.ButtonStyle.primary)
@@ -216,7 +220,8 @@ def add_asset_commands(
                     interaction,
                     _catalog_row(locale, asset, currency_symbol),
                     discord.utils.escape_markdown(asset.purpose), view=view,
-                    draw=partial(property_card, locale, asset.kind, asset.id, asset.name, f"{asset.price} {currency_symbol}"),
+                    draw=partial(property_card, locale, asset.kind, asset.id, asset.name,
+                                 f"{asset.price} {currency_symbol}", piece_art(original, fallback=None)),
                 )
                 return
 
@@ -275,6 +280,9 @@ def add_asset_commands(
                         ("UTC", click.created_at.strftime("%d.%m.%Y %H:%M")),
                     )
                     panel = Actions(click)
+                    if asset.owner_company_id is None and asset.kind == AssetKind.HOUSING:
+                        panel.button("home.enter", partial(homes.callback, home_id=asset.id),
+                                     style=discord.ButtonStyle.primary)
                     sell_command = assets.get_command("sell")
                     if sell_command and asset.owner_company_id is None:
                         form_button(panel, "menu.resell", sell_command, asset_id=asset_id)
@@ -290,6 +298,8 @@ def add_asset_commands(
                         descriptions={a.id: message(locale, "assets.owner.personal") if a.owner_company_id is None
                                       else message(locale, "assets.owner.company", id=str(a.owner_company_id)) for a in owned})
             view.pages(partial(mine.callback, company_id=company_id), page, len(owned) == ASSET_PAGE_SIZE)
+            if company_id is None:
+                view.button("home.title", homes.callback)
             view.button("ui.catalog", catalog.callback)
             if resale_command := assets.get_command("resale"):
                 view.button("ui.resale", resale_command.callback)

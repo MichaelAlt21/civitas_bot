@@ -4,11 +4,13 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 
 from civitas.app.agenda import Diagnostics, Notice
 from civitas.app.court import CourtNomination
+from civitas.app.court_appeals import FILING_PERIOD, appeal_conflicts
+from civitas.app.law import reviewable_revision
 from civitas.app.prosecutor import ProsecutorMotion
 from civitas.domain.citizens import Citizen
 from civitas.domain.jobs import JobClaimStatus
@@ -17,14 +19,16 @@ from civitas.domain.private_jobs import PrivateJobStatus
 from civitas.domain.treasury import ContractStatus
 
 from .court_appeal_models import CourtAppealConfirmationRow, CourtAppealRow
+from .court_appeals import PostgresCourtAppealRepository, _appeal_query, _to_appeal
 from .court_case_models import CourtActDecisionRow, CourtCaseRecusalRow, CourtCaseRow, CourtCaseSubstituteRow
-from .court_cases import PostgresCourtCaseRepository, _case_query, _to_case
+from .court_cases import _case_query, _to_case
 from .court_models import CourtAppointmentRow, CourtApprovalRow, CourtNominationRow, CourtRemovalProposalRow
 from .government import _effective_office_end
 from .city import city_sites
 from .districts import district_overview
 from .government_models import PublicOfficeRow
 from .jobs_models import WorkClaimRow, WorkTaskRow
+from .law import _to_law
 from .law_models import LawConfirmationRow, LawRevisionRow
 from .maintenance_models import EconomyMaintenanceRow
 from .market_models import OrderRow
@@ -44,7 +48,7 @@ def _open_appeals(guild_id: int):
     )
 
 
-class PostgresAgendaRepository(PostgresCourtCaseRepository):
+class PostgresAgendaRepository(PostgresCourtAppealRepository):
     async def districts(self, actor, senator, rules):
         return await district_overview(self._session, actor, senator, rules)
 
@@ -54,6 +58,11 @@ class PostgresAgendaRepository(PostgresCourtCaseRepository):
     async def assignments(self, actor: Citizen, now: datetime, offices: set[str]) -> list[Notice]:
         uid, gid = actor.id, actor.guild_id
         items = []
+        invitations = await self._session.scalars(text("""
+            SELECT home_id FROM residence_guests WHERE guild_id=:guild AND guest_id=:actor AND NOT seen
+            ORDER BY home_id
+        """), {"guild": gid, "actor": uid})
+        items.extend(Notice("visit", number) for number in invitations)
         arbiter = "arbiter" in offices
         order = OrderRow
         buying = order.buyer_citizen_id == uid
@@ -114,11 +123,14 @@ class PostgresAgendaRepository(PostgresCourtCaseRepository):
                          prosecutor: ProsecutorMotion | None) -> list[Notice]:
         uid, gid = actor.id, actor.guild_id
         law = LawRevisionRow
-        pending = select(law.id, law.act_kind).where(
+        pending = select(law).where(
             law.guild_id == gid, law.proposer_citizen_id != uid,
             ~select(LawConfirmationRow.revision_id).where(LawConfirmationRow.revision_id == law.id).exists(),
         )
-        items = [Notice(kind.lower(), number) for number, kind in await self._session.execute(pending)]
+        items = []
+        for revision in await self._session.scalars(pending):
+            if await reviewable_revision(self, _to_law(revision, None), now):
+                items.append(Notice(revision.act_kind.lower(), revision.id))
         terms = select(PublicOfficeRow.id).where(
             PublicOfficeRow.guild_id == gid, PublicOfficeRow.starts_at <= now, _effective_office_end() > now,
         )
@@ -151,7 +163,69 @@ class PostgresAgendaRepository(PostgresCourtCaseRepository):
         items.extend(Notice("motion", n) for n in await self._session.scalars(motions))
         return items
 
-    async def court_notices(self, actor: Citizen, offices: set[str]) -> list[Notice]:
+    async def _substitutions(self, actor, offices, now, judge, prosecutor):
+        case, sub, recusal = CourtCaseRow, CourtCaseSubstituteRow, CourtCaseRecusalRow
+        gid, uid = actor.guild_id, actor.id
+        president = select(PublicOfficeRow.holder_citizen_id).where(
+            PublicOfficeRow.guild_id == gid, PublicOfficeRow.office == "PRESIDENT",
+            PublicOfficeRow.starts_at <= now, _effective_office_end() > now,
+        )
+        # Several proposals may coexist. Once one is signed twice, all others are obsolete.
+        approved = sub.__table__.alias("approved")
+        filled = select(approved.c.id).where(
+            approved.c.guild_id == gid, approved.c.case_id == sub.case_id,
+            approved.c.role == sub.role, approved.c.second_signed_at.is_not(None),
+        ).exists()
+        undecided = ~select(CourtActDecisionRow.case_id).where(
+            CourtActDecisionRow.guild_id == gid, CourtActDecisionRow.case_id == case.id,
+        ).exists()
+        def recused(role, incumbent):
+            return select(recusal.case_id).where(
+                recusal.guild_id == gid, recusal.case_id == case.id,
+                recusal.role == role, recusal.actor_id == incumbent,
+            ).exists()
+
+        conflicts = {}
+        if judge:
+            incumbent = judge.candidate_citizen_id
+            law = LawConfirmationRow
+            signed_act = select(law.revision_id).where(
+                law.guild_id == gid, law.revision_id == case.law_revision_id,
+                or_(law.proposer_citizen_id == incumbent, law.confirmed_by_citizen_id == incumbent),
+            ).exists()
+            conflicts["JUDGE"] = and_(undecided, or_(
+                recused("JUDGE", incumbent), case.filer_citizen_id == incumbent,
+                case.respondent_citizen_id == incumbent, and_(case.kind == "ADMINISTRATIVE", signed_act),
+            ))
+        if prosecutor:
+            incumbent = prosecutor.subject_citizen_id
+            conflicts["PROSECUTOR"] = and_(
+                case.for_state | case.against_state,
+                or_(recused("PROSECUTOR", incumbent), case.respondent_citizen_id == incumbent),
+            )
+
+        items = []
+        for role, required in conflicts.items():
+            if "senator" in offices:
+                pending = select(sub.id).join(case, case.id == sub.case_id).where(
+                    sub.guild_id == gid, case.guild_id == gid, sub.role == role, sub.proposer_id.in_(president),
+                    sub.proposer_id != uid, sub.candidate_id != uid, sub.first_senator_id.is_distinct_from(uid),
+                    ~filled, required,
+                )
+                items.extend(Notice("sign_" + role.lower(), number)
+                             for number in await self._session.scalars(pending))
+            if "president" in offices:
+                proposed = select(sub.id).where(
+                    sub.guild_id == gid, sub.case_id == case.id, sub.role == role,
+                    or_(sub.second_signed_at.is_not(None), sub.proposer_id == uid),
+                ).exists()
+                needed = select(case.id).where(case.guild_id == gid, undecided, required, ~proposed)
+                items.extend(Notice("replace_" + role.lower(), number)
+                             for number in await self._session.scalars(needed))
+        return items
+
+    async def court_notices(self, discord_guild_id: int, actor: Citizen, offices: set[str], now: datetime,
+                            judge: CourtNomination | None, prosecutor: ProsecutorMotion | None) -> list[Notice]:
         uid, gid = actor.id, actor.guild_id
         case, sub, recusal = CourtCaseRow, CourtCaseSubstituteRow, CourtCaseRecusalRow
 
@@ -177,8 +251,32 @@ class PostgresAgendaRepository(PostgresCourtCaseRepository):
             record = _to_case(*row)
             kind = "paused" if record.paused else "hearing" if record.hearing_at else "case"
             items.append(Notice(kind, record.id, None if record.paused else record.hearing_at))
-        if "commission" in offices:
-            items.extend(Notice("appeal", n) for n in await self._session.scalars(_open_appeals(gid)))
+        decision = CourtActDecisionRow
+        deadlines = (
+            select(case.id, decision.decided_at)
+            .join(decision, decision.case_id == case.id)
+            .where(
+                case.guild_id == gid, decision.guild_id == gid,
+                decision.decided_at.between(now - FILING_PERIOD, now),
+                ~select(CourtAppealRow.case_id).where(CourtAppealRow.case_id == case.id).exists(),
+                or_(case.respondent_citizen_id == uid, ~case.for_state & (case.filer_citizen_id == uid),
+                    (case.for_state | case.against_state) & assigned("PROSECUTOR", "prosecutor" in offices)),
+            )
+        )
+        for number, decided_at in await self._session.execute(deadlines):
+            items.append(Notice("appeal_deadline", number, decided_at + FILING_PERIOD))
+        if offices & {"senator", "president"}:
+            items.extend(await self._substitutions(actor, offices, now, judge, prosecutor))
+        appeals = _appeal_query(CourtAppealRow.guild_id == gid, CourtAppealRow.case_id.in_(_open_appeals(gid)))
+        for row in await self._session.execute(appeals):
+            appeal = _to_appeal(*row)
+            if (appeal.opened_at and appeal.closes_at and appeal.opened_at <= now < appeal.closes_at
+                    and actor.discord_user_id in appeal.eligible_user_ids):
+                items.append(Notice("appeal_vote", appeal.case_id, appeal.closes_at))
+            elif "commission" in offices and uid not in await appeal_conflicts(self, discord_guild_id, appeal):
+                tally = await self.get_appeal_tally(gid, appeal.case_id, appeal.round_number)
+                if not tally or tally.recorded_by_citizen_id != uid:
+                    items.append(Notice("appeal", appeal.case_id, appeal.closes_at))
         return items
 
     async def diagnostics(self, guild_id: int, now: datetime, commissioners: frozenset[int],

@@ -5,6 +5,7 @@ import logging
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from functools import partial
 
 import discord
@@ -15,6 +16,7 @@ from civitas.app.government import GovernmentError, GovernmentErrorReason, Gover
 from civitas.domain.government import CrisisResolution, Election, ElectionCancellation, ElectionStatus, Impeachment, OfficeKind, OfficeTerm
 
 from . import graphics
+from .campaigns import campaign_views, guided_tally, platforms
 from .portraits import Portrait, can_attach, portraits
 from .controls import Action, Actions, Field, Form
 from .localization import command_description, message
@@ -111,6 +113,8 @@ def _election_details(locale: discord.Locale, election: Election) -> list[str]:
             quorum=str(election.quorum),
         ),
     ]
+    if election.ballot_url:
+        rows.append(f"<{election.ballot_url}>")
     if election.retry_of_id is not None:
         rows.append(message(locale, "election.detail.retry", id=str(election.retry_of_id)))
     if election.replacement_of_id is not None:
@@ -296,6 +300,7 @@ def add_government_commands(
         senators = [(i, portrait(seats.get(i))) for i in sorted(set(range(1, senate_seats + 1)) | seats.keys())]
         panel = Actions(interaction, public=not private)
         panel.button("poll.ballots", ballots)
+        panel.button("campaign.title", choose_board)
         panel.button("ui.results", results.callback)
         if not rows and not can_attach(interaction):
             await send_lines(interaction, message(locale, "government.offices.empty"), ephemeral=private, view=panel)
@@ -307,6 +312,7 @@ def add_government_commands(
 
     def links(click):
         view = Actions(click)
+        view.button("campaign.title", choose_board)
         view.button("menu.offices", offices.callback)
         view.button("ui.results", results.callback)
         return view
@@ -320,12 +326,15 @@ def add_government_commands(
             for poll in polls:
                 office = message(locale, f"government.office.{poll.office.value.lower()}")
                 people = await portraits(click, poll.candidate_discord_user_ids) if can_attach(click) else {}
+                view = links(click)
+                if poll.url:
+                    view.add_item(discord.ui.Button(label=message(locale, "campaign.vote"), url=poll.url, row=3))
                 await send_private_lines(
                     click, f"**{office} · № {poll.id}**", message(locale, "poll.external"),
                     message(locale, "poll.info", seats=str(poll.seats), quorum=str(poll.quorum)),
                     message(locale, "poll.until", date=discord.utils.format_dt(poll.closes_at, "f")),
                     " · ".join(f"<@{uid}>" for uid in poll.candidate_discord_user_ids),
-                    view=links(click), draw=partial(graphics.ballot, locale, poll, people),
+                    *platforms(poll.programs), view=view, draw=partial(graphics.ballot, locale, poll, people),
                 )
 
     async def private_result(click, election_id):
@@ -340,6 +349,7 @@ def add_government_commands(
     def election_menu(interaction, records, *, public=False):
         broadcast = public and not via_menu(interaction)
         view = Actions(interaction, public=broadcast)
+        view.button("campaign.title", choose_board)
         view.select("ui.election", ((r.id, _election_row(interaction.locale, r)) for r in records),
                     private_result if public else inspect_election.callback)
         if public:
@@ -421,14 +431,49 @@ def add_government_commands(
             message(click.locale, "ui.nominees", office=office_name), view=selection, ephemeral=True,
         )
 
-    def protocol_actions(interaction, record: Election):
+    async def poll_instructions(click, *, record):
+        await click.response.defer(ephemeral=True, thinking=True)
+        people = await portraits(click, record.candidate_discord_user_ids, photos=False)
+        locale = click.locale
+        end = record.extended_until or record.closes_at
+        labels = [f"{i} · <@{uid}> · " + discord.utils.escape_markdown(people[uid].name)
+                  if uid in people else f"{i} · <@{uid}>"
+                  for i, uid in enumerate(record.candidate_discord_user_ids, 1)]
+        panel = Actions(click)
+        panel.button("ui.voters", partial(voters.callback, election_id=record.id))
+        panel.button("ui.refresh", partial(inspect_election.callback, election_id=record.id))
+        await send_private_lines(
+            click, message(locale, "campaign.setup", id=record.id,
+                           office=message(locale, "government.office." + record.office.value.lower()),
+                           end=discord.utils.format_dt(end, "f")),
+            *labels, message(locale, "campaign.abstain"), view=panel,
+        )
+
+    def commission_details(locale, record, *, review=()):
+        lines = _election_details(locale, record)
+        if record.certified_at or record.cancellation:
+            return lines
+        if record.status in (ElectionStatus.OPEN, ElectionStatus.EXTENDED):
+            end = record.extended_until or record.closes_at
+            key = "campaign.extend" if record.extended_until else "campaign.wait"
+            if datetime.now(UTC) >= end:
+                key = "campaign.closed"
+            lines.insert(1, message(locale, key, end=discord.utils.format_dt(end, "f")))
+        elif record.protocol and "certify" not in review:
+            lines.insert(1, message(locale, "campaign.signature"))
+        return lines
+
+    def protocol_actions(interaction, record: Election, *, people=None, review=()):
         view = Actions(interaction)
         view.button("ui.voters", partial(voters.callback, election_id=record.id))
         view.button("ui.refresh", partial(inspect_election.callback, election_id=record.id))
+        if interaction.user.id in record.candidate_discord_user_ids and not record.certified_at and not record.is_cancelled:
+            view.button("ui.active", active_elections.callback)
+            return view
         if record.is_political_crisis_open:
             if record.crisis_resolution is None:
                 view.form("ui.crisis", resolve_crisis.callback, record.id, Field("ui.reason"))
-            else:
+            elif "crisis" in review:
                 view.form("ui.end_crisis", confirm_crisis.callback, record.id, Field("ui.reason"))
         elif record.is_cancelled:
             view.button("ui.replace_vote", partial(choose_candidates, office=record.office, replacement=record.id))
@@ -436,25 +481,40 @@ def add_government_commands(
             view.button("ui.retry_vote", partial(choose_candidates, office=record.office, retry=record.id))
         elif record.certified_at is None:
             if record.status in (ElectionStatus.OPEN, ElectionStatus.EXTENDED):
-                template = ", ".join(f"{i}=" for i in record.candidate_discord_user_ids)
-                view.form(
-                    "ui.protocol", record_protocol.callback, record.id,
-                    Field("ui.source", 500, default=record.protocol.source_url if record.protocol else None),
-                    Field("ui.participants", 10, number=True),
-                    Field("ui.tallies", 4000, paragraph=True, default=template if len(template) <= 4000 else None),
-                    Field("ui.reason"),
-                )
-            elif record.protocol is not None:
+                now = datetime.now(UTC)
+                if now < (record.extended_until or record.closes_at):
+                    if record.status == ElectionStatus.OPEN and not record.cancellation:
+                        view.button("campaign.prepare", partial(poll_instructions, record=record), row=3)
+                        if not record.ballot_url and record.opens_at <= now:
+                            view.button("campaign.link", partial(publish, record=record), row=3,
+                                        style=discord.ButtonStyle.primary)
+                else:
+                    view.button("campaign.tally", partial(guided_tally, record=record,
+                                                          submit=record_protocol.callback, people=people),
+                                style=discord.ButtonStyle.primary, row=3)
+                    template = ", ".join(f"{i}=" for i in record.candidate_discord_user_ids)
+                    source = record.ballot_url or (record.protocol.source_url if record.protocol else None)
+                    view.form(
+                        "ui.protocol", record_protocol.callback, record.id,
+                        Field("ui.source", 500, default=source), Field("ui.participants", 10, number=True),
+                        Field("ui.tallies", 4000, paragraph=True, default=template if len(template) <= 4000 else None),
+                        Field("ui.reason"), style=discord.ButtonStyle.secondary,
+                    )
+            elif record.protocol is not None and "certify" in review:
                 view.form("ui.certify", certify_election.callback, record.id, Field("ui.reason"),
                           style=discord.ButtonStyle.success)
             if record.cancellation is None:
                 view.form("ui.cancel_vote", cancel_election.callback, record.id, Field("ui.public_reason"),
                           style=discord.ButtonStyle.danger)
-            else:
+            elif "cancel" in review:
                 view.form("ui.confirm_cancel", confirm_cancellation.callback, record.id, Field("ui.reason"),
                           style=discord.ButtonStyle.danger)
         view.button("ui.active", active_elections.callback)
         return view
+
+    choose_board, publish = campaign_views(
+        government_service, _commission_response, ballots, commission_details, protocol_actions,
+    )
 
     @commission.command(name="active", description=command_description("election.commission.active"))
     async def active_elections(interaction: discord.Interaction) -> None:
@@ -512,7 +572,7 @@ def add_government_commands(
                 replacement_of_id=replacement_of_id,
             )
             await send_private_lines(
-                interaction, *_election_details(interaction.locale, record), view=protocol_actions(interaction, record),
+                interaction, *commission_details(interaction.locale, record), view=protocol_actions(interaction, record),
             )
 
     @commission.command(name="record", description=command_description("election.commission.record"))
@@ -535,7 +595,7 @@ def add_government_commands(
                 participants=participants, tallies=_tallies(tally), reason=reason,
             )
             await send_private_lines(
-                interaction, *_election_details(interaction.locale, record), view=protocol_actions(interaction, record),
+                interaction, *commission_details(interaction.locale, record), view=protocol_actions(interaction, record),
             )
 
     @commission.command(name="inspect", description=command_description("election.commission.inspect"))
@@ -544,7 +604,10 @@ def add_government_commands(
         async with _commission_response(interaction):
             record = await government_service.get_election(interaction.guild_id, interaction.user.id, election_id)
             locale = interaction.locale
-            rows = _election_details(locale, record)
+            review = ()
+            if record.protocol or record.cancellation or record.crisis_resolution:
+                review = await government_service.independent_review(interaction.guild_id, interaction.user.id, record)
+            rows = commission_details(locale, record, review=review)
             resolution = record.crisis_resolution
             if resolution is not None and resolution.confirmed_at is None:
                 rows.append(_crisis_resolution_reply(locale, resolution))
@@ -553,7 +616,11 @@ def add_government_commands(
             cancellation = record.cancellation
             if cancellation is not None and cancellation.confirmed_at is None:
                 rows.extend((_cancellation_reply(locale, cancellation), _cancellation_reason(locale, cancellation)))
-            await send_private_lines(interaction, *rows, view=protocol_actions(interaction, record))
+            people = None
+            if record.status in (ElectionStatus.OPEN, ElectionStatus.EXTENDED):
+                people = await portraits(interaction, record.candidate_discord_user_ids, photos=False)
+            await send_private_lines(interaction, *rows,
+                                     view=protocol_actions(interaction, record, people=people, review=review))
 
     @commission.command(name="certify", description=command_description("election.commission.certify"))
     @app_commands.describe(election_id=command_description("election.id"), reason=command_description("election.reason"))

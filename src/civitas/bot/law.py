@@ -127,7 +127,7 @@ def add_law_commands(
                 if current and current.subject_user_id == interaction.user.id:
                     view.button("ui.charge", partial(choose_accused, command=cases.get_command("charge"),
                                                      revision_id=record.id))
-        if record.confirmed_at is None:
+        if record.confirmed_at is None and await service.can_confirm(interaction.guild_id, interaction.user.id, record):
             view.confirm("menu.sign_act", message(interaction.locale, "menu.sign_prompt", id=str(record.id)),
                          partial(confirm.callback, revision_id=record.id))
         view.button(f"ui.{registry}", list_effective.callback)
