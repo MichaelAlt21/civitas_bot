@@ -39,7 +39,7 @@ async def test_denied_or_unverified_has_no_agenda(desk):
         await service.load(102, 105)
     repo.is_allowed.assert_not_awaited()
     repo.is_allowed.return_value = False
-    assert await service.load(101, 105) == Agenda()
+    assert await service.load(101, 105) == Agenda(access_revoked=True)
     repo.get_profile.assert_not_awaited()
     repo.is_allowed.return_value = True
     repo.get_profile.return_value = Citizen(5, 1, 105, CitizenStatus.LEFT, NOW, NOW)

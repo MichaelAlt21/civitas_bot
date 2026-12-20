@@ -13,8 +13,10 @@ from civitas.app.private_jobs import PrivateJobError, PrivateJobService
 from civitas.domain.ledger import LedgerError, LedgerErrorReason
 from civitas.domain.private_jobs import PrivateJob
 
+from .history import screen
 from .confirmation import OperationConfirmation
 from .controls import Actions, Field
+from .panel import defer_reply
 from .graphics import cards_enabled
 from .job_art import Listing, board, job_card
 from .localization import command_description, message
@@ -34,7 +36,7 @@ def _error_reply(locale: discord.Locale, error: CitizenshipAccessError | Private
 
 @asynccontextmanager
 async def _work_response(interaction: discord.Interaction) -> AsyncIterator[None]:
-    await interaction.response.defer(ephemeral=True, thinking=True)
+    await defer_reply(interaction)
     try:
         yield
     except _WORK_ERRORS as error:
@@ -208,6 +210,7 @@ def add_private_job_commands(
 
     @work.command(name="list", description=command_description("work.list"))
     @app_commands.describe(job_id=command_description("work.id"), page=command_description("work.page"))
+    @screen
     async def list_jobs(
         interaction: discord.Interaction, job_id: app_commands.Range[int, 1] | None = None,
         page: app_commands.Range[int, 1] = 1,
@@ -225,6 +228,7 @@ def add_private_job_commands(
 
     @work.command(name="mine", description=command_description("work.mine"))
     @app_commands.describe(page=command_description("work.page"))
+    @screen
     async def mine(interaction: discord.Interaction, page: app_commands.Range[int, 1] = 1) -> None:
         async with _work_response(interaction):
             jobs = await private_jobs_service.list_my_jobs(interaction.guild_id, interaction.user.id, page=page)

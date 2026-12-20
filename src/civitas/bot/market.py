@@ -12,13 +12,15 @@ from civitas.app.market import MARKET_PAGE_SIZE, MarketError, MarketService
 from civitas.domain.ledger import LedgerError
 from civitas.domain.market import MAX_DELIVERY_HOURS, Company, MarketOrder, OrderStatus
 
+from .history import remember, screen
 from .confirmation import OperationConfirmation
-from .controls import Actions, Field
+from .controls import Actions, Field, navigation
+from .panel import defer_reply, replacement, via_menu
 from .graphics import document
 from .portraits import portraits
 from .menu_forms import form_button
 from .localization import command_description, message
-from .responses import navigation, send_private_lines as _reply, via_menu
+from .responses import send_private_lines as _reply
 
 _MARKET_ERRORS = (CitizenshipAccessError, MarketError, LedgerError)
 _ORDER_ACTIONS = (
@@ -36,7 +38,7 @@ def _error_reply(locale: discord.Locale, error: CitizenshipAccessError | MarketE
 
 @asynccontextmanager
 async def _market_response(interaction: discord.Interaction) -> AsyncIterator[None]:
-    await interaction.response.defer(ephemeral=True, thinking=True)
+    await defer_reply(interaction)
     try:
         yield
     except _MARKET_ERRORS as error:
@@ -68,9 +70,9 @@ async def _show_page(
     await _reply(interaction, *parts, view=view)
 
 
-class _OfferBrowser(discord.ui.View):
+class _OfferBrowser(Actions):
     def __init__(self, interaction, offers, page, currency_symbol, show_page, preview):
-        super().__init__(timeout=600)
+        super().__init__(interaction)
         self.page = page
         self.show_page = show_page
         self.preview = preview
@@ -186,7 +188,7 @@ def add_market_commands(
         name: app_commands.Range[str, 1, 80],
         activity: app_commands.Range[str, 1, 200],
     ) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await defer_reply(interaction)
         fee = market_service.registration_fee
 
         async def commit(click: discord.Interaction, key: str) -> str:
@@ -209,6 +211,7 @@ def add_market_commands(
 
     @companies.command(name="info", description=command_description("company.info"))
     @app_commands.describe(company_id=command_description("company.id"), balance=command_description("company.balance"))
+    @screen
     async def info(
         interaction: discord.Interaction,
         company_id: app_commands.Range[int, 1] | None = None,
@@ -247,6 +250,16 @@ def add_market_commands(
             view = Actions(interaction)
             if company.owner_discord_user_id == interaction.user.id:
                 view.button("ui.balance", partial(info.callback, company_id=company_id, balance=True))
+                jobs = tree.get_command("jobs", guild=guild_scope)
+                if jobs and (firm_jobs := jobs.get_command("firms")):
+                    if balance:
+                        reserved = await market_service.salary_reserve(interaction.guild_id, interaction.user.id, company_id)
+                        parts.append(message(locale, "dice.reserve", name=_label(company.name),
+                                             amount=f"{reserved} {currency_symbol}"))
+                        parts.append(message(locale, "dice.available", amount=f"{amount-reserved} {currency_symbol}"))
+                    view.button("dice.firms", firm_jobs.callback, row=3)
+                if jobs and (quick := jobs.get_command("quick")):
+                    view.button("dice.title", quick.callback, row=3)
                 assets = tree.get_command("assets", guild=guild_scope)
                 if assets and (mine := assets.get_command("mine")):
                     view.button("ui.company_assets", partial(mine.callback, company_id=company_id), row=3)
@@ -266,13 +279,14 @@ def add_market_commands(
     async def list_offers(interaction: discord.Interaction, page: app_commands.Range[int, 1] = 1) -> None:
         await show_offers(interaction, page)
 
+    @screen
     async def show_offers(interaction, page, *, update=False):
         locale = interaction.locale
         # A component update edits the catalogue. A new slash command opens it privately.
         if update:
             await interaction.response.defer()
         else:
-            await interaction.response.defer(ephemeral=True, thinking=True)
+            await defer_reply(interaction)
         try:
             offers = await market_service.list_offers(interaction.guild_id, interaction.user.id, page=page)
         except _MARKET_ERRORS as error:
@@ -291,7 +305,7 @@ def add_market_commands(
         view = None
         if offers or page > 1:
             view = _OfferBrowser(interaction, offers, page, currency_symbol, show_offers, buy.callback)
-        await interaction.edit_original_response(embed=embed, view=navigation(interaction, view), allowed_mentions=discord.AllowedMentions.none())
+        await interaction.edit_original_response(**replacement(embed=embed, view=navigation(interaction, view)))
 
     @market.command(name="offer", description=command_description("market.offer"))
     @app_commands.describe(
@@ -388,6 +402,8 @@ def add_market_commands(
     ) -> None:
         locale = interaction.locale
         guild_id, user_id = interaction.guild_id, interaction.user.id
+        if action == "view":
+            remember(interaction, order_command.callback, order_id=order_id, page=page, disputes_only=disputes_only)
         async with _market_response(interaction):
             listing = order_id is None and action == "view"
             if not listing and (page is not None or disputes_only is not None):

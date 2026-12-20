@@ -18,6 +18,7 @@ from civitas.app.court_cases import (
     CASE_MAX_PAGE,
     CASE_PAGE_SIZE,
     CASE_STATEMENT_MAX_LENGTH,
+    CLOSURE_REASON_MAX_LENGTH,
     AdministrativeDecision,
     AdministrativeOutcome,
     AppealStatus,
@@ -33,7 +34,9 @@ from civitas.app.court_cases import (
 from civitas.app.law import ActKind
 from civitas.domain.court_sanctions import ARTICLE_MAX_LENGTH, CUSTODY_RANGE, FINE_RANGE, CourtSentence, SanctionTerm
 
-from .controls import Actions, Field, Form, confirm_action
+from .history import screen
+from .controls import Actions, Field, Form, confirm_action, show_prompt
+from .panel import defer_reply
 from .hearing import hearing_picker, sentence_editor
 from .menu_forms import form_button
 from .graphics import cards_enabled, ruling
@@ -95,8 +98,10 @@ async def run_custody_role_sync(
 
 
 @asynccontextmanager
-async def _court_response(interaction: discord.Interaction) -> AsyncIterator[None]:
-    await interaction.response.defer(ephemeral=True, thinking=True)
+async def _court_response(
+    interaction: discord.Interaction, *, reason_limit: int = ACT_DECISION_REASON_MAX_LENGTH,
+) -> AsyncIterator[None]:
+    await defer_reply(interaction)
     locale = interaction.locale
     try:
         yield
@@ -109,7 +114,7 @@ async def _court_response(interaction: discord.Interaction) -> AsyncIterator[Non
     except CourtCaseError as error:
         await send_private_lines(interaction, message(
             locale, f"court.case.error.{error.reason.value}", limit=str(CASE_STATEMENT_MAX_LENGTH),
-            reason_limit=str(ACT_DECISION_REASON_MAX_LENGTH),
+            reason_limit=str(reason_limit),
         ))
 
 
@@ -151,11 +156,66 @@ def _case_summary(locale: discord.Locale, record: CourtCase | CaseSummary) -> st
         parts.append(message(locale, "court.case.error.paused"))
     if record.appeal_status:
         parts.append(_appeal_label(locale, record.appeal_status))
-    if record.hearing_at is not None:
+    if record.closed_at is not None:
+        parts.append(message(locale, "court.case.closed", date=discord.utils.format_dt(record.closed_at, style="f")))
+    elif record.hearing_at is not None:
         parts.append(message(locale, "court.case.hearing", date=discord.utils.format_dt(record.hearing_at, style="f")))
     else:
         parts.append(message(locale, "court.case.no_hearing"))
     return " · ".join(parts)
+
+
+def _case_label(locale, record):
+    kind = message(locale, f"court.case.kind.{record.kind.value.lower()}")
+    return f"#{record.id} · {kind}" + (" · " + message(locale, "operator.closed") if record.closed_at else "")
+
+
+def add_operator_cases(admin: app_commands.Group, service: CourtCaseService) -> None:
+    """Keep the operator workflow independent of access to private statements."""
+    @admin.command(name="cases", description=command_description("admin.cases"))
+    @app_commands.describe(page=command_description("court.case.page"))
+    @screen
+    async def pending(interaction: discord.Interaction, page: app_commands.Range[int, 1, CASE_MAX_PAGE] = 1) -> None:
+        async with _court_response(interaction):
+            records = await service.operator_cases(interaction.guild_id, interaction.user.id, page=page)
+            locale = interaction.locale
+            view = Actions(interaction)
+            view.select("ui.choose_case", ((r.id, _case_label(locale, r)) for r in records), details,
+                        descriptions={r.id: r.filed_at.strftime("%Y-%m-%d %H:%M UTC") for r in records})
+            view.pages(pending.callback, page, len(records) == CASE_PAGE_SIZE and page < CASE_MAX_PAGE)
+            view.button("ui.refresh", partial(pending.callback, page=page))
+            title = message(locale, "operator.pending" if records else "operator.empty", page=str(page))
+            await send_private_lines(interaction, title, *(_case_summary(locale, r) for r in records), view=view)
+
+    @screen
+    async def details(interaction: discord.Interaction, case_id: int) -> None:
+        async with _court_response(interaction):
+            case = await service.operator_case(interaction.guild_id, interaction.user.id, case_id)
+            locale = interaction.locale
+            view = Actions(interaction)
+            view.form("operator.close", partial(review, hearing=case.hearing_at), case_id,
+                      Field("operator.reason", CLOSURE_REASON_MAX_LENGTH), style=discord.ButtonStyle.danger)
+            view.button("desk.cases", pending.callback)
+            await send_private_lines(
+                interaction, _case_summary(locale, case),
+                message(locale, "operator.filed", date=discord.utils.format_dt(case.filed_at, style="f")),
+                message(locale, "operator.warning"), view=view,
+            )
+
+    async def review(click, case_id, reason, *, hearing):
+        async def commit(request):
+            async with _court_response(request, reason_limit=CLOSURE_REASON_MAX_LENGTH):
+                await service.close_case(request.guild_id, request.user.id, case_id,
+                                         reason=reason, expected_hearing_at=hearing)
+                # A closed case can no longer be opened in the active queue.
+                if request.extras.get("trail"):
+                    request.extras["trail"] = request.extras["trail"][:-1]
+                view = Actions(request)
+                view.button("desk.cases", pending.callback)
+                await send_private_lines(request, message(request.locale, "operator.done", id=str(case_id)), view=view)
+
+        prompt = message(click.locale, "operator.confirm", id=str(case_id), reason=_escaped_text_parts(reason)[0])
+        await confirm_action(click, prompt, commit)
 
 
 def _escaped_text_parts(value: str) -> list[str]:
@@ -341,7 +401,7 @@ def _add_case_commands(tree: app_commands.CommandTree, court: app_commands.Group
         async def selected(pick):
             respondent = users.values[0]
             if not isinstance(respondent, discord.Member) or respondent.bot:
-                await pick.response.send_message(message(pick.locale, "court.case.error.invalid_parties"), ephemeral=True)
+                await show_prompt(pick, message(pick.locale, "court.case.error.invalid_parties"))
                 return
             title = message(pick.locale, "ui.civil")
             await pick.response.send_modal(Form(
@@ -351,7 +411,7 @@ def _add_case_commands(tree: app_commands.CommandTree, court: app_commands.Group
 
         users.callback = selected
         view.add_item(users)
-        await click.response.send_message(message(click.locale, "ui.respondent"), view=view, ephemeral=True)
+        await show_prompt(click, message(click.locale, "ui.respondent"), view=view)
 
     async def decide(click, case_id, reason, article="", *, outcome, key):
         choice = app_commands.Choice(name=outcome.value, value=outcome.value)
@@ -462,6 +522,7 @@ def _add_case_commands(tree: app_commands.CommandTree, court: app_commands.Group
 
     @cases.command(name="show", description=command_description("court.case.show"))
     @app_commands.describe(case_id=command_description("court.case.id"))
+    @screen
     async def show(interaction: discord.Interaction, case_id: app_commands.Range[int, 1]) -> None:
         async with _court_response(interaction):
             _require_guild(interaction, guild_scope)
@@ -469,7 +530,10 @@ def _add_case_commands(tree: app_commands.CommandTree, court: app_commands.Group
                 interaction.guild_id, interaction.user.id, case_id,
             )
             parts = [_case_summary(interaction.locale, record)]
-            if cards_enabled(interaction):
+            if record.closed_at is not None:
+                parts.append(message(interaction.locale, "operator.reason"))
+                parts.extend(_escaped_text_parts(record.closure_reason or ""))
+            elif cards_enabled(interaction):
                 stages = (
                     ("art.filed", True), ("art.scheduled", record.hearing_at is not None),
                     ("art.hearing", record.hearing_at is not None and record.hearing_at <= datetime.now(UTC)),
@@ -484,9 +548,9 @@ def _add_case_commands(tree: app_commands.CommandTree, court: app_commands.Group
             view = Actions(interaction)
             if record.administrative_outcome is not None or record.merits_outcome is not None:
                 view.button("ui.decision", partial(decision.callback, case_id=case_id), style=discord.ButtonStyle.primary)
-            elif is_judge:
+            elif is_judge and not record.closed_at:
                 judge_buttons(view, record)
-            if record.administrative_outcome is None and record.merits_outcome is None:
+            if not record.closed_at and record.administrative_outcome is None and record.merits_outcome is None:
                 for role in await service.recusal_options(interaction.guild_id, interaction.user.id, case_id):
                     key = "court.recuse_" + role.lower()
                     prompt = f"**{message(interaction.locale, key)}**\n" + message(
@@ -500,6 +564,7 @@ def _add_case_commands(tree: app_commands.CommandTree, court: app_commands.Group
 
     @cases.command(name="list", description=command_description("court.case.list"))
     @app_commands.describe(page=command_description("court.case.page"))
+    @screen
     async def list_cases(interaction: discord.Interaction, page: app_commands.Range[int, 1, CASE_MAX_PAGE] = 1) -> None:
         async with _court_response(interaction):
             _require_guild(interaction, guild_scope)
@@ -507,7 +572,7 @@ def _add_case_commands(tree: app_commands.CommandTree, court: app_commands.Group
             locale = interaction.locale
             view = Actions(interaction)
             view.select("ui.choose_case", (
-                (r.id, f"#{r.id} · " + message(locale, f"court.case.kind.{r.kind.value.lower()}")) for r in records
+                (r.id, _case_label(locale, r)) for r in records
             ), show.callback)
             view.pages(list_cases.callback, page, len(records) == CASE_PAGE_SIZE and page < CASE_MAX_PAGE)
             view.button("ui.civil", choose_respondent, style=discord.ButtonStyle.primary)
@@ -562,6 +627,7 @@ def _add_case_commands(tree: app_commands.CommandTree, court: app_commands.Group
         app_commands.Choice(name="Substitute Judge", value="JUDGE"),
         app_commands.Choice(name="State Representative", value="PROSECUTOR"),
     ])
+    @screen
     async def substitute_details(
         interaction: discord.Interaction, proposal_id: app_commands.Range[int, 1], role: app_commands.Choice[str],
     ) -> None:
@@ -686,6 +752,7 @@ def _add_case_commands(tree: app_commands.CommandTree, court: app_commands.Group
 
     @cases.command(name="decision", description=command_description("court.case.decision"))
     @app_commands.describe(case_id=command_description("court.case.id"))
+    @screen
     async def decision(interaction: discord.Interaction, case_id: app_commands.Range[int, 1]) -> None:
         async with _court_response(interaction):
             _require_guild(interaction, guild_scope)
@@ -697,6 +764,7 @@ def _add_case_commands(tree: app_commands.CommandTree, court: app_commands.Group
 
     @cases.command(name="fine_status", description=command_description("court.case.fine_status"))
     @app_commands.describe(case_id=command_description("court.case.id"))
+    @screen
     async def fine_status(interaction: discord.Interaction, case_id: app_commands.Range[int, 1]) -> None:
         async with _court_response(interaction):
             _require_guild(interaction, guild_scope)
@@ -711,6 +779,7 @@ def _add_case_commands(tree: app_commands.CommandTree, court: app_commands.Group
     @app_commands.choices(act_kind=[
         _choice(f"court.case.choice.act_kind.{kind.value.lower()}", kind.value) for kind in ActKind
     ])
+    @screen
     async def list_returns(
         interaction: discord.Interaction, act_kind: app_commands.Choice[str], page: app_commands.Range[int, 1, CASE_MAX_PAGE] = 1,
     ) -> None:
@@ -804,6 +873,7 @@ def add_court_commands(
 
     @court.command(name="removal", description=command_description("court.removal"))
     @app_commands.describe(proposal_id=command_description("court.removal.proposal_id"))
+    @screen
     async def removal_details(interaction: discord.Interaction, proposal_id: app_commands.Range[int, 1]) -> None:
         async with _court_response(interaction):
             _require_guild(interaction, guild_scope)
@@ -821,6 +891,7 @@ def add_court_commands(
             )
 
     @court.command(name="current", description=command_description("court.current"))
+    @screen
     async def current(interaction: discord.Interaction) -> None:
         async with _court_response(interaction):
             _require_guild(interaction, guild_scope)
@@ -835,6 +906,7 @@ def add_court_commands(
 
     @court.command(name="nomination", description=command_description("court.nomination"))
     @app_commands.describe(nomination_id=command_description("court.nomination_id"))
+    @screen
     async def nomination_details(interaction: discord.Interaction, nomination_id: app_commands.Range[int, 1]) -> None:
         async with _court_response(interaction):
             _require_guild(interaction, guild_scope)

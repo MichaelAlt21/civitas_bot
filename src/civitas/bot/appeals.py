@@ -12,7 +12,9 @@ from discord import app_commands
 from civitas.app.citizens import AccessDeniedReason, CitizenshipAccessError
 from civitas.app.court_appeals import CourtAppeal, CourtAppealError, CourtAppealService
 
+from .history import screen
 from .controls import Action, Actions, Field, confirm_action
+from .panel import defer_reply
 from .localization import command_description, message
 from .responses import send_private_lines
 
@@ -46,7 +48,7 @@ async def run_court_fines(client: discord.Client, service: CourtAppealService | 
 
 @asynccontextmanager
 async def _appeal_response(interaction: discord.Interaction) -> AsyncIterator[None]:
-    await interaction.response.defer(ephemeral=True, thinking=True)
+    await defer_reply(interaction)
     try:
         yield
     except CitizenshipAccessError as error:
@@ -119,6 +121,7 @@ def add_appeal_commands(
         raise ValueError("Register the court group before appeal commands")
     appeal = app_commands.Group(name="appeal", description=command_description("court.appeal"))
 
+    @screen
     async def check_tally(click, case_id):
         async with _appeal_response(click):
             _require_guild(click, guild_scope)
@@ -198,6 +201,7 @@ def add_appeal_commands(
     @app_commands.describe(
         case_id=command_description("court.case.id"), page=command_description("election.voters.page"),
     )
+    @screen
     async def voters(
         interaction: discord.Interaction, case_id: app_commands.Range[int, 1], page: app_commands.Range[int, 1] = 1,
     ) -> None:
@@ -240,6 +244,7 @@ def add_appeal_commands(
 
     @appeal.command(name="show", description=command_description("court.appeal.show"))
     @app_commands.describe(case_id=command_description("court.case.id"))
+    @screen
     async def show(interaction: discord.Interaction, case_id: app_commands.Range[int, 1]) -> None:
         async with _appeal_response(interaction):
             _require_guild(interaction, guild_scope)

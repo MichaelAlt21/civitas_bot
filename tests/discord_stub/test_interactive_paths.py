@@ -416,8 +416,15 @@ async def test_challenge_and_appeal_require_explicit_action(tree):
     listing = click()
     await tree.get_command("law", guild=GUILD).get_command("list").callback(listing)
     revision = await pick(view(listing), 18)
-    pages = revision.followup.send.await_args_list
-    assert len(pages) > 1 and all("view" not in page.kwargs for page in pages[:-1])
+    revision.followup.send.assert_awaited_once()
+    panel = view(revision)
+    assert button(panel, "1 / 3").disabled
+    next_page = click()
+    next_page.message = SimpleNamespace(flags=discord.MessageFlags(ephemeral=True))
+    await next(item for item in panel.children if str(getattr(item, "emoji", "")) == "▶️").callback(next_page)
+    next_page.followup.send.assert_not_awaited()
+    assert button(panel, "2 / 3").disabled
+    assert "Long law" in next_page.edit_original_response.await_args.kwargs["content"]
     await submit(await form(view(revision), "Оспорить закон"), "My rights")
     service.file_challenge.assert_awaited_once_with(
         GUILD.id, USER, law_revision_id=18, statement="My rights", idempotency_key="12345",

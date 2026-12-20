@@ -25,7 +25,7 @@ ADMIN = 999
 async def setup(engine, genesis=8000):
     uow, _, _, _ = await npc._setup(engine, treasury_genesis=genesis)
     admission = AdmissionService(PostgresAdmissionUnitOfWork(engine), guild_id=G)
-    await admission.initialize(npc.WORKERS)
+    await admission.initialize(())
     async with uow() as repo:
         actor, = await repo.get_citizens(G, (A,))
         await WalletFunding(starter_grant=250, treasury_genesis=genesis).fund_registered_citizen(repo, actor)

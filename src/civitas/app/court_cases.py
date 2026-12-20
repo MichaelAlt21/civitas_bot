@@ -12,12 +12,14 @@ from civitas.domain.court_sanctions import CourtSentence
 from civitas.domain.government import OfficeKind
 from civitas.domain.ledger import MAX_AMOUNT, MAX_IDEMPOTENCY_KEY_LENGTH
 
+from .admin_operators import AdminOperatorPolicy
 from .citizens import AccessDeniedReason, CitizenshipAccessError, is_discord_id
 from .court import CourtNomination
 from .law import ActKind, LawRevision
 from .prosecutor import ProsecutorMotion
 
 CASE_STATEMENT_MAX_LENGTH = 1800
+CLOSURE_REASON_MAX_LENGTH = 200
 ACT_DECISION_REASON_MAX_LENGTH = 1000
 CASE_PAGE_SIZE = 10
 CASE_MAX_PAGE = 1000
@@ -104,6 +106,8 @@ class CourtCase:
     merits_outcome: MeritsOutcome | None = None
     appeal_status: AppealStatus | None = None
     paused: bool = False
+    closed_at: datetime | None = None
+    closure_reason: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -118,9 +122,14 @@ class CaseSummary:
     merits_outcome: MeritsOutcome | None = None
     appeal_status: AppealStatus | None = None
     paused: bool = False
+    closed_at: datetime | None = None
+    closure_reason: str | None = None
 
 
 class CourtCaseErrorReason(StrEnum):
+    CLOSED = "closed"
+    OPERATOR_REQUIRED = "operator_required"
+    HEARING_CHANGED = "hearing_changed"
     PAUSED = "paused"
     SUBSTITUTE_NOT_ALLOWED = "substitute_not_allowed"
     INVALID_REQUEST = "invalid_request"
@@ -176,7 +185,10 @@ class CourtCaseRepository(Protocol):
     async def add_case(self, case: CourtCase, request_key: str) -> CourtCase: ...
     async def ruling_judge(self, discord_guild_id: int, case_id: int) -> int | None: ...
     async def get_case(self, discord_guild_id: int, case_id: int) -> CourtCase | None: ...
-    async def list_cases(self, discord_guild_id: int, *, limit: int, offset: int) -> tuple[CourtCase, ...]: ...
+    async def list_cases(
+        self, discord_guild_id: int, *, limit: int, offset: int, open_only: bool = False,
+    ) -> tuple[CourtCase, ...]: ...
+    async def add_closure(self, case: CourtCase, user_id: int, reason: str, now: datetime) -> None: ...
     async def schedule_hearing(
         self, case: CourtCase, *, judge_citizen_id: int, hearing_at: datetime, scheduled_at: datetime, request_key: str,
     ) -> CourtCase: ...
@@ -232,7 +244,7 @@ def _check_number(value: int, reason: CourtCaseErrorReason) -> None:
 def _summary(case: CourtCase) -> CaseSummary:
     return CaseSummary(
         case.id, case.kind, case.law_revision_id, case.filed_at, case.hearing_at, case.act_kind,
-        case.administrative_outcome, case.merits_outcome, case.appeal_status, case.paused,
+        case.administrative_outcome, case.merits_outcome, case.appeal_status, case.paused, case.closed_at, case.closure_reason,
     )
 
 
@@ -248,13 +260,61 @@ def _public_reason(value: str) -> str:
 class CourtCaseService:
     def __init__(
         self, unit_of_work: Callable[[], AbstractAsyncContextManager[CourtCaseRepository]], *,
-        guild_id: int, clock: Callable[[], datetime] = _utcnow,
+        guild_id: int, clock: Callable[[], datetime] = _utcnow, operator_policy: AdminOperatorPolicy | None = None,
     ) -> None:
         if not is_discord_id(guild_id):
             raise ValueError("guild_id must be a Discord snowflake")
         self._unit_of_work = unit_of_work
         self._guild_id = guild_id
         self._clock = clock
+        self._operators = operator_policy
+
+    def _require_operator(self, guild_id: int | None, user_id: int) -> None:
+        self._require_guild(guild_id)
+        if self._operators is None or not self._operators.allows(guild_id, user_id):
+            raise CourtCaseError(CourtCaseErrorReason.OPERATOR_REQUIRED)
+
+    @staticmethod
+    def _require_open(case: CourtCase) -> None:
+        if case.closed_at is not None:
+            raise CourtCaseError(CourtCaseErrorReason.CLOSED)
+        if case.administrative_outcome or case.merits_outcome:
+            raise CourtCaseError(CourtCaseErrorReason.ALREADY_DECIDED)
+
+    async def operator_cases(self, guild_id: int | None, user_id: int, *, page: int = 1) -> tuple[CaseSummary, ...]:
+        self._require_operator(guild_id, user_id)
+        if type(page) is not int or not 1 <= page <= CASE_MAX_PAGE:
+            raise CourtCaseError(CourtCaseErrorReason.INVALID_REQUEST)
+        async with self._unit_of_work() as repo:
+            return tuple(map(_summary, await repo.list_cases(
+                self._guild_id, limit=CASE_PAGE_SIZE, offset=(page - 1) * CASE_PAGE_SIZE, open_only=True,
+            )))
+
+    async def operator_case(self, guild_id: int | None, user_id: int, case_id: int) -> CaseSummary:
+        self._require_operator(guild_id, user_id)
+        _check_number(case_id, CourtCaseErrorReason.NOT_FOUND)
+        async with self._unit_of_work() as repo:
+            case = await self._require_case(repo, case_id)
+            self._require_open(case)
+            return _summary(case)
+
+    async def close_case(
+        self, guild_id: int | None, user_id: int, case_id: int, *, reason: str, expected_hearing_at: datetime | None,
+    ) -> None:
+        self._require_operator(guild_id, user_id)
+        _check_number(case_id, CourtCaseErrorReason.NOT_FOUND)
+        reason = _public_reason(reason)
+        if len(reason) > CLOSURE_REASON_MAX_LENGTH:
+            raise CourtCaseError(CourtCaseErrorReason.INVALID_REASON)
+        async with self._unit_of_work() as repo:
+            case = await self._require_case(repo, case_id)
+            # Serialize with scheduling, appointments and rulings, then refresh the confirmation.
+            await repo.lock_election_cycle(case.guild_id)
+            case = await self._require_case(repo, case_id)
+            self._require_open(case)
+            if case.hearing_at != expected_hearing_at:
+                raise CourtCaseError(CourtCaseErrorReason.HEARING_CHANGED)
+            await repo.add_closure(case, user_id, reason, self._now())
 
     async def file_civil(
         self, guild_id: int | None, user_id: int, *, statement: str, respondent_user_id: int | None = None,
@@ -371,7 +431,10 @@ class CourtCaseService:
                     substitute_id is None and judge is not None and judge.candidate_citizen_id == actor.id
                     and not await repository.is_recused(record, "JUDGE", actor.id)
                 ):
-                    return record, True, not record.paused and not await self._has_judicial_conflict(repository, record, actor.id)
+                    return record, True, (
+                        record.closed_at is None and not record.paused
+                        and not await self._has_judicial_conflict(repository, record, actor.id)
+                    )
                 if record.for_state or record.against_state:
                     if await self._state_representative(repository, record) == actor.id:
                         return record, True, False
@@ -546,7 +609,7 @@ class CourtCaseService:
             if not actor:
                 return ()
             case = await self._require_case(repo, case_id)
-            if case.administrative_outcome or case.merits_outcome:
+            if case.closed_at or case.administrative_outcome or case.merits_outcome:
                 return ()
             judge = await repo.get_active_court_nomination(self._guild_id, self._now())
             prosecutor = await repo.get_active_prosecutor(self._guild_id) if case.for_state or case.against_state else None
@@ -565,6 +628,8 @@ class CourtCaseService:
             actor = await self._lock_for_actor(repository, user_id)
             now = self._now()
             case = await self._require_case(repository, case_id)
+            if case.closed_at is not None:
+                raise CourtCaseError(CourtCaseErrorReason.CLOSED)
             if role == "JUDGE":
                 judge = await repository.get_active_court_nomination(self._guild_id, now)
                 allowed = (
@@ -682,6 +747,8 @@ class CourtCaseService:
     async def _check_substitute_candidate(
         self, repository: CourtCaseRepository, case: CourtCase, candidate_id: int, now: datetime, role: str,
     ) -> None:
+        if case.closed_at is not None:
+            raise CourtCaseError(CourtCaseErrorReason.CLOSED)
         if role == "JUDGE":
             await self._check_case_judge_candidate(repository, case, candidate_id, now)
             return
@@ -727,6 +794,8 @@ class CourtCaseService:
         authorized_id = substitute_id if substitute_id is not None else judge.candidate_citizen_id if judge else None
         if actor.id != authorized_id:
             raise CourtCaseError(CourtCaseErrorReason.JUDGE_REQUIRED)
+        if record.closed_at is not None:
+            raise CourtCaseError(CourtCaseErrorReason.CLOSED)
         if record.paused:
             raise CourtCaseError(CourtCaseErrorReason.PAUSED)
         if await self._has_judicial_conflict(repository, record, actor.id):

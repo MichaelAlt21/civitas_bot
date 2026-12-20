@@ -6,7 +6,8 @@ from typing import get_origin
 import discord
 from discord import app_commands
 
-from .controls import Actions, component_error, confirm_action
+from .history import inherit
+from .controls import Actions, component_error, confirm_action, show_prompt
 from .localization import message
 
 Option = discord.AppCommandOptionType
@@ -115,6 +116,7 @@ class CommandForm(discord.ui.Modal):
         self.command = command
         self.run = run
         self.owner = (interaction.guild_id, interaction.user.id)
+        self.trail = getattr(interaction, "extras", {}).get("trail", ())
         self.saved = saved or {}
         self.offset = offset
         self.bound = bound or {}
@@ -145,9 +147,10 @@ class CommandForm(discord.ui.Modal):
             await click.response.send_modal(CommandForm(click, self.command, self.run, bound=self.bound, **state))
 
         view.button(button, resume, style=discord.ButtonStyle.primary)
-        await interaction.response.send_message(prompt, ephemeral=True, view=view)
+        await show_prompt(interaction, prompt, view=view)
 
     async def on_submit(self, interaction):
+        inherit(self, interaction)
         values = self.bound | self.saved
         for param, field in self.fields:
             try:

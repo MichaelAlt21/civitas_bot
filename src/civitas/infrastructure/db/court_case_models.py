@@ -1,7 +1,8 @@
 from datetime import datetime
+from decimal import Decimal
 
 from sqlalchemy import (
-    BigInteger, Boolean, CheckConstraint, DateTime, ForeignKeyConstraint, Identity, Index, String, Text, UniqueConstraint,
+    BigInteger, Boolean, CheckConstraint, DateTime, ForeignKeyConstraint, Identity, Index, Numeric, String, Text, UniqueConstraint,
     text,
 )
 from sqlalchemy.orm import Mapped, mapped_column
@@ -56,6 +57,26 @@ class CourtCaseRow(Base):
     statement: Mapped[str] = mapped_column(Text)
     filed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
     request_key: Mapped[str] = mapped_column(String(128))
+
+
+class CourtCaseClosureRow(Base):
+    __tablename__ = "court_case_closures"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["guild_id", "case_id", "case_filed_at"], ["court_cases.guild_id", "court_cases.id", "court_cases.filed_at"],
+            name="fk_case_closures_case",
+        ),
+        CheckConstraint("closed_at >= case_filed_at", name="ck_case_closures_time"),
+        CheckConstraint("operator_discord_user_id BETWEEN 1 AND 18446744073709551615", name="ck_case_closures_operator"),
+        CheckConstraint("char_length(btrim(reason)) BETWEEN 1 AND 200", name="ck_case_closures_reason"),
+    )
+
+    case_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    guild_id: Mapped[int] = mapped_column(BigInteger)
+    case_filed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    closed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    operator_discord_user_id: Mapped[Decimal] = mapped_column(Numeric(20, 0))
+    reason: Mapped[str] = mapped_column(Text)
 
 
 class CourtCaseRecusalRow(Base):

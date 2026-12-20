@@ -95,3 +95,17 @@ async def test_menu_panorama_and_public_gallery(bot, loc):
     image = gallery(loc, items, 1, {USER: Portrait("Alex", b"bad data")})
     assert Image.open(BytesIO(image)).width == 1080
     assert gallery(loc, (TOWER,), 1) != gallery(loc, (replace(TOWER, level=4),), 1)
+
+
+async def test_market_decor_and_display_art():
+    from civitas.app.districts import DistrictView, Facade
+    from civitas.bot.district_art import skyline
+    from civitas.bot.property_library import _DISPLAY, PROPERTIES
+    from civitas.bot.residence_art import exhibit_card
+
+    base = ((Facade.JADE, 2),)
+    fancy = DistrictView(base, 0, (("badge", "neon", "crown", "ad"),))
+    assert skyline("ru", fancy).tobytes() != skyline("ru", DistrictView(base)).tobytes()
+    for item in _DISPLAY[len(PROPERTIES):]:
+        if item.kind.value == "equipment":
+            assert exhibit_card("en", item.art, item.en, 1, "2026", 0).startswith(b"\x89PNG")

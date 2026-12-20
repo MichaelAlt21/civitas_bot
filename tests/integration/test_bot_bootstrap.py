@@ -68,7 +68,7 @@ async def test_bot_bootstrap_wires_enabled_modules_without_discord(pg_engine, mo
         wallet = bot.tree.get_command("wallet", guild=bot.guild_scope)
         assert {command.name for command in wallet.commands} == {"balance", "history", "transfer", "receipt", "receipts"}
         admin = bot.tree.get_command("admin", guild=bot.guild_scope)
-        assert {command.name for command in admin.commands} == {"admission", "audit", "maintenance", "setup"}
+        assert {command.name for command in admin.commands} == {"admission", "audit", "cases", "exchange", "maintenance", "setup"}
         court = bot.tree.get_command("court", guild=bot.guild_scope)
         assert {command.name for command in court.commands} >= {
             "nominate", "approve", "current", "case", "propose_removal", "approve_removal",

@@ -302,26 +302,26 @@ async def test_remove_with_ambiguous_or_invalid_target_stays_private(admission_c
 @pytest.mark.asyncio
 async def test_list_displays_members_privately_and_pages_through_admission(admission_commands):
     service, _, _, admission = admission_commands
-    service.list_allowed.side_effect = [tuple(range(801, 801 + ADMISSION_PAGE_SIZE)), ()]
+    service.list_revoked.side_effect = [tuple(range(801, 801 + ADMISSION_PAGE_SIZE)), ()]
     first, empty = interaction(administrator=True), interaction(administrator=True)
     callback = admission.get_command("list").callback
 
     await callback(first, 2)
     await callback(empty, 3)
 
-    assert service.list_allowed.await_args.kwargs == {"administrator": True, "page": 3}
+    assert service.list_revoked.await_args.kwargs == {"administrator": True, "page": 3}
     first_reply = private_replies(first)
-    assert "Список допуска · Страница 2" in first_reply
+    assert "Доступ закрыт · Страница 2" in first_reply
     assert "<@801> · `801`" in first_reply
     assert "`/admin admission list page:3`" in first_reply
-    assert "На странице 3 нет записей допуска" in private_replies(empty)
+    assert "На странице 3 нет ограничений" in private_replies(empty)
 
 
 @pytest.mark.asyncio
 async def test_admission_permissions_and_guild_errors_are_private(admission_commands):
     service, _, _, admission = admission_commands
     service.set_allowed.side_effect = AdmissionError(AdmissionErrorReason.ADMINISTRATOR_REQUIRED)
-    service.list_allowed.side_effect = CitizenshipAccessError(AccessDeniedReason.WRONG_GUILD)
+    service.list_revoked.side_effect = CitizenshipAccessError(AccessDeniedReason.WRONG_GUILD)
     non_admin = interaction()
     wrong_guild = interaction(guild_id=GUILD_ID + 1, administrator=True)
 
@@ -329,7 +329,7 @@ async def test_admission_permissions_and_guild_errors_are_private(admission_comm
     await admission.get_command("list").callback(wrong_guild)
 
     assert service.set_allowed.await_args.kwargs["administrator"] is False
-    service.list_allowed.assert_awaited_once_with(GUILD_ID + 1, OPERATOR_ID, administrator=True, page=1)
+    service.list_revoked.assert_awaited_once_with(GUILD_ID + 1, OPERATOR_ID, administrator=True, page=1)
     assert "нужно право администратора Discord" in private_replies(non_admin)
     assert "сервер" in private_replies(wrong_guild)
 
@@ -440,3 +440,30 @@ async def test_setup_report_channel_checks_permissions_and_can_clear_channel(set
     assert "<#903>" in private_replies(selected)
     assert "Embed Links" in private_replies(rejected)
     assert "отключено" in private_replies(clearing)
+
+
+@pytest.mark.asyncio
+async def test_open_admission_shows_revoke_even_when_empty_and_restores_only_on_confirmation(admission_commands):
+    service, _, _, admission = admission_commands
+    service.list_revoked.side_effect = [(), (801,)]
+    empty = interaction(administrator=True)
+    await admission.get_command("list").callback(empty)
+    assert "открыта всем" in private_replies(empty)
+    controls = empty.followup.send.await_args.kwargs["view"]
+    assert any(item.label == "Отозвать допуск" for item in controls.children)
+
+    listing = interaction(administrator=True)
+    await admission.get_command("list").callback(listing)
+    panel = listing.followup.send.await_args.kwargs["view"]
+    selector = next(item for item in panel.children if isinstance(item, discord.ui.Select))
+    selector._values = ["801"]
+    choice = interaction(administrator=True)
+    choice.response.send_message = AsyncMock()
+    await selector.callback(choice)
+    service.set_allowed.assert_not_awaited()
+    prompt = choice.response.send_message.await_args.kwargs["view"]
+    confirm = interaction(administrator=True)
+    await prompt.children[0].callback(confirm)
+    service.set_allowed.assert_awaited_once_with(
+        GUILD_ID, OPERATOR_ID, administrator=True, target_user_id=801, allowed=True, reason="",
+    )

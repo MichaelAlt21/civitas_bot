@@ -13,7 +13,9 @@ from civitas.app.jobs import JOBS_PAGE_SIZE, JobError, JobErrorReason, JobServic
 from civitas.domain.jobs import JobCategory, JobClaim, JobClaimStatus, JobTask
 from civitas.domain.ledger import LedgerError, LedgerErrorReason
 
-from .controls import Actions, Field, Form
+from .history import screen
+from .controls import Actions, Field, Form, show_prompt
+from .panel import defer_reply
 from .graphics import cards_enabled
 from .job_art import Listing, board, claim_update, job_card
 from .localization import command_description, message
@@ -22,7 +24,7 @@ from .responses import send_private_lines as _reply
 
 @asynccontextmanager
 async def _job_response(interaction: discord.Interaction) -> AsyncIterator[None]:
-    await interaction.response.defer(ephemeral=True, thinking=True)
+    await defer_reply(interaction)
     try:
         yield
     except CitizenshipAccessError as error:
@@ -119,10 +121,15 @@ def add_job_commands(
         work = tree.get_command("work", guild=guild_scope)
         if isinstance(work, app_commands.Group) and (other := work.get_command("list")):
             view.button("ui.work", other.callback)
+        if quick := jobs.get_command("quick"):
+            view.button("dice.title", quick.callback, style=discord.ButtonStyle.success, row=3)
+        if firms := jobs.get_command("firms"):
+            view.button("dice.firms", firms.callback, row=3)
         if careers := jobs.get_command("careers"):
             view.button("ui.careers", careers.callback, style=discord.ButtonStyle.primary)
         return view
 
+    @screen
     async def my_tasks(interaction: discord.Interaction, page: int = 1) -> None:
         async with _job_response(interaction):
             locale = interaction.locale
@@ -152,6 +159,7 @@ def add_job_commands(
 
     @jobs.command(name="list", description=command_description("jobs.list"))
     @app_commands.describe(task_id=command_description("jobs.task_id"), page=command_description("jobs.page"))
+    @screen
     async def list_jobs(
         interaction: discord.Interaction, task_id: app_commands.Range[int, 1] | None = None,
         page: app_commands.Range[int, 1] | None = None,
@@ -229,6 +237,7 @@ def add_job_commands(
             await _reply(interaction, _status(interaction.locale, record), view=task_actions(interaction, task_id, record),
                          draw=partial(claim_update, interaction.locale, record.task_id, record.status))
 
+    @screen
     async def choose_category(click):
         view = Actions(click)
         categories = tuple(JobCategory)
@@ -248,7 +257,7 @@ def add_job_commands(
         view.select("ui.category", (
             (i, message(click.locale, f"jobs.category.{category.value}")) for i, category in enumerate(categories)
         ), selected)
-        await click.response.send_message(message(click.locale, "ui.category"), view=view, ephemeral=True)
+        await show_prompt(click, message(click.locale, "ui.category"), view=view)
 
     @staff.command(name="publish", description=command_description("jobs.staff.publish"))
     @app_commands.choices(category=_category_choices())
@@ -289,6 +298,7 @@ def add_job_commands(
 
     @staff.command(name="review", description=command_description("jobs.staff.review"))
     @app_commands.describe(task_id=command_description("jobs.review_task_id"), page=command_description("jobs.page"))
+    @screen
     async def review(
         interaction: discord.Interaction, task_id: app_commands.Range[int, 1] | None = None,
         page: app_commands.Range[int, 1] | None = None,

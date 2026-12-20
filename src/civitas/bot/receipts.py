@@ -14,7 +14,9 @@ from civitas.app.citizens import CitizenshipAccessError
 from civitas.app.receipts import ReceiptService, ReceiptUndeliverable
 from civitas.domain.receipts import ReceiptDelivery
 
+from .history import screen
 from .controls import Actions
+from .panel import defer_reply
 from .finance_art import receipt_card
 from .responses import send_private_lines
 from .localization import command_description, language_for_locale, message, transaction_label
@@ -36,7 +38,7 @@ def add_receipt_commands(
     @wallet.command(name="receipts", description=command_description("wallet.receipts"))
     @app_commands.describe(enabled=command_description("wallet.receipts.enabled"))
     async def receipts(interaction: discord.Interaction, enabled: bool) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await defer_reply(interaction)
         locale = interaction.locale
         preference = language_for_locale(locale) if enabled else None
         try:
@@ -49,8 +51,9 @@ def add_receipt_commands(
 
     @wallet.command(name="receipt", description=command_description("wallet.receipt"))
     @app_commands.describe(transaction_id=command_description("wallet.receipt.transaction_id"))
+    @screen
     async def receipt_detail(interaction: discord.Interaction, transaction_id: app_commands.Range[int, 1]) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await defer_reply(interaction)
         locale = interaction.locale
         draw = view = None
         try:

@@ -11,6 +11,7 @@ from civitas.app.seasons import Conditions
 
 from .archive_art import gallery_card, term_status
 from .city_art import GOLD, INK, MINT
+from .history import screen
 from .controls import Actions
 from .district_art import skyline
 from .graphics import WIDTH, _Print
@@ -99,6 +100,7 @@ def add_chronicle(group, service, respond, projects, capsules):
         view.select("chronicle.pick", [(t.id, f"{_date(t.start)} · {label(t)}") for t in terms], select,
                     descriptions={t.id: message(loc, "chronicle.term", id=str(t.id)) for t in terms})
 
+    @screen
     async def portraits_page(click, *, page=1):
         async with respond(click):
             loc = click.locale
@@ -120,6 +122,7 @@ def add_chronicle(group, service, respond, projects, capsules):
             await reply(click, hint, *lines, title=message(loc, "ui.gallery"), view=view, draw=draw,
                         image_hint=hint if terms and len(people) == len({t.president for t in terms}) else None)
 
+    @screen
     async def show(click, *, page=1, number=None, initial=False, phase=None):
         async with respond(click):
             loc = click.locale
@@ -172,6 +175,7 @@ def add_chronicle(group, service, respond, projects, capsules):
             await reply(click, *rows, title=message(loc, "ui.chronicle"), view=view, image_hint=heading,
                         draw=partial(album, language_for_locale(loc), record, initial, name, actual, scene))
 
+    @screen
     async def timeline(click, *, number, selection, initial, page=1, all_time=False, phase=None):
         async with respond(click):
             loc = click.locale

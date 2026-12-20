@@ -2,7 +2,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker
 from sqlalchemy.sql.elements import ColumnElement
@@ -72,6 +72,9 @@ def _to_order(row: OrderRow) -> MarketOrder:
 
 
 class PostgresMarketRepository(PostgresJobsRepository):
+    async def salary_reserve(self, company_id: int) -> int:
+        return await self._session.scalar(select(func.staff_reserved(company_id)))
+
     async def _get_company(
         self, guild_id: int, criterion: ColumnElement[bool]
     ) -> Company | None:

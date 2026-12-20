@@ -211,3 +211,15 @@ async def test_allows_more_than_thirty_eligible_citizens(
         assert result.outcome == RegistrationOutcome.CREATED
 
     assert len(repository.citizens) == 31
+
+
+@pytest.mark.asyncio
+async def test_default_registration_is_open_only_in_the_configured_guild(repository):
+    service = CitizensService(repository.unit_of_work, guild_id=DISCORD_GUILD_ID)
+    with pytest.raises(CitizenshipAccessError):
+        await service.register(DISCORD_GUILD_ID + 1, DISCORD_USER_ID)
+    with pytest.raises(CitizenshipAccessError):
+        await service.register(DISCORD_GUILD_ID, 0)
+    first = await service.register(DISCORD_GUILD_ID, DISCORD_USER_ID)
+    assert first.outcome == RegistrationOutcome.CREATED
+    assert repository.audit_events[0].reason == "discord_registration"

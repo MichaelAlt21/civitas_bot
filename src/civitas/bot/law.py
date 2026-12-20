@@ -23,9 +23,11 @@ from civitas.app.law import (
 )
 from civitas.app.prosecutor import ProsecutorService
 
-from .controls import Actions, Field, Form
+from .history import screen
+from .controls import Actions, Field, Form, show_prompt
+from .panel import defer_reply, via_menu
 from .localization import command_description, message
-from .responses import send_private_lines, via_menu
+from .responses import send_private_lines
 
 
 _REGISTRY_ERRORS = {
@@ -40,7 +42,7 @@ _REGISTRY_ERRORS = {
 
 @asynccontextmanager
 async def _law_response(interaction: discord.Interaction, *, registry: str) -> AsyncIterator[None]:
-    await interaction.response.defer(ephemeral=True, thinking=True)
+    await defer_reply(interaction)
     locale = interaction.locale
     try:
         yield
@@ -99,7 +101,7 @@ def add_law_commands(
         async def selected(pick):
             respondent = users.values[0]
             if not isinstance(respondent, discord.Member) or respondent.bot:
-                await pick.response.send_message(message(pick.locale, "court.case.error.invalid_parties"), ephemeral=True)
+                await show_prompt(pick, message(pick.locale, "court.case.error.invalid_parties"))
                 return
 
             async def charge(submission, occurred, statement):
@@ -112,7 +114,7 @@ def add_law_commands(
 
         users.callback = selected
         view.add_item(users)
-        await click.response.send_message(message(click.locale, "ui.defendant"), view=view, ephemeral=True)
+        await show_prompt(click, message(click.locale, "ui.defendant"), view=view)
 
     async def actions(interaction, record):
         view = Actions(interaction)
@@ -164,6 +166,7 @@ def add_law_commands(
 
     @group.command(name="show", description=command_description(f"{registry}.show"))
     @app_commands.describe(code=command_description(f"{registry}.code"), at=command_description(f"{registry}.at"))
+    @screen
     async def show(
         interaction: discord.Interaction, code: app_commands.Range[str, 1, LAW_CODE_MAX_LENGTH], at: str | None = None,
     ) -> None:
@@ -174,6 +177,7 @@ def add_law_commands(
 
     @group.command(name="revision", description=command_description(f"{registry}.revision"))
     @app_commands.describe(revision_id=command_description(f"{registry}.revision_id"))
+    @screen
     async def revision(interaction: discord.Interaction, revision_id: app_commands.Range[int, 1]) -> None:
         async with _law_response(interaction, registry=registry):
             _require_guild(interaction, guild_scope)
@@ -182,6 +186,7 @@ def add_law_commands(
 
     @group.command(name="list", description=command_description(f"{registry}.list"))
     @app_commands.describe(page=command_description("law.page"))
+    @screen
     async def list_effective(interaction: discord.Interaction, page: app_commands.Range[int, 1, LAW_MAX_PAGE] = 1) -> None:
         async with _law_response(interaction, registry=registry):
             _require_guild(interaction, guild_scope)

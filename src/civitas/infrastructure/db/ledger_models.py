@@ -93,7 +93,7 @@ class FinancialTransactionRow(Base):
             "kind IN ('GENESIS', 'STARTER_GRANT', 'TRANSFER', 'NPC_PAYOUT', "
             "'COMPANY_FEE', 'ORDER_FUND', 'ORDER_SETTLE', 'ORDER_REFUND', 'ASSET_PURCHASE', 'ASSET_RESALE', "
             "'STATE_CONTRACT_PAYOUT', 'PRIVATE_JOB_FUND', 'PRIVATE_JOB_PAY', 'PRIVATE_JOB_REFUND', 'COURT_FINE_HOLD', "
-            "'COURT_FINE_REFUND', 'COURT_FINE_SETTLE', 'SALARY', 'CAREER_FEE')",
+            "'COURT_FINE_REFUND', 'COURT_FINE_SETTLE', 'SALARY', 'CAREER_FEE', 'STAFF_SALARY', 'D20_REWARD', 'D20_PENALTY', 'IMPORT_PURCHASE')",
             name="ck_financial_transactions_kind",
         ),
         CheckConstraint("entry_count >= 2", name="ck_financial_transactions_entry_count"),

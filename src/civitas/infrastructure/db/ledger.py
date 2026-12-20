@@ -338,6 +338,8 @@ class PostgresLedgerRepository(PostgresCitizensRepository):
         current = dict(balances.tuples().all())
         for account in accounts:
             balance = current.get(account.id, 0) + entries[account.id]
+            if account.kind == AccountKind.COMPANY and entries[account.id] < 0 and kind != TransactionKind.STAFF_SALARY:
+                balance -= await self._session.scalar(select(func.staff_reserved(account.organization_id)))
             if account.kind != AccountKind.ISSUER and balance < 0:
                 raise LedgerError(LedgerErrorReason.INSUFFICIENT_FUNDS)
             if (
@@ -390,6 +392,25 @@ def _validate_accounts(
     accounts: list[FinancialAccountRow],
     entries: Mapping[int, int],
 ) -> None:
+    if kind == TransactionKind.IMPORT_PURCHASE:
+        if (key.startswith("import:") and len(accounts) == 2
+                and all(a.kind == AccountKind.ISSUER if entries[a.id] > 0
+                        else a.kind in (AccountKind.PERSONAL, AccountKind.COMPANY) for a in accounts)):
+            return
+        raise LedgerError(LedgerErrorReason.INVALID_POSTING)
+    if kind in (TransactionKind.D20_REWARD, TransactionKind.D20_PENALTY):
+        sign = 1 if kind == TransactionKind.D20_REWARD else -1
+        if (key.startswith("d20:") and sum(a.kind == AccountKind.ISSUER for a in accounts) == 1
+                and all(entries[a.id]*sign < 0 if a.kind == AccountKind.ISSUER
+                        else a.kind in (AccountKind.COMPANY, AccountKind.PERSONAL) and entries[a.id]*sign > 0
+                        for a in accounts)):
+            return
+        raise LedgerError(LedgerErrorReason.INVALID_POSTING)
+    if kind == TransactionKind.STAFF_SALARY:
+        if (key.startswith("staff:") and len(accounts) == 2
+                and all(a.kind == (AccountKind.COMPANY if entries[a.id] < 0 else AccountKind.PERSONAL) for a in accounts)):
+            return
+        raise LedgerError(LedgerErrorReason.INVALID_POSTING)
     if kind in (TransactionKind.PRIVATE_JOB_FUND, TransactionKind.PRIVATE_JOB_PAY, TransactionKind.PRIVATE_JOB_REFUND):
         if len(accounts) == 2:
             debit = next(account for account in accounts if entries[account.id] < 0)

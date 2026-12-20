@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 from alembic import command
 from alembic.config import Config
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.exc import DBAPIError
 
 from civitas.app.admission import AdmissionError, AdmissionErrorReason, AdmissionService
@@ -44,18 +44,17 @@ async def test_discord_admission_changes_persist_and_preserve_citizen_and_grant(
             GUILD, ADMIN, administrator=True, target_user_id=PLAYER, allowed=allowed, reason=reason,
         )
 
-    with pytest.raises(CitizenshipAccessError, match=AccessDeniedReason.NOT_ALLOWED):
-        await citizens.register(GUILD, PLAYER)
+    await admission.authorize(GUILD, PLAYER)
+    assert not await update_admission(True)
     with pytest.raises(AdmissionError, match=AdmissionErrorReason.ADMINISTRATOR_REQUIRED):
         await admission.set_allowed(GUILD, PLAYER, administrator=False, target_user_id=PLAYER, allowed=True)
     with pytest.raises(CitizenshipAccessError, match=AccessDeniedReason.WRONG_GUILD):
-        await admission.list_allowed(GUILD + 1, ADMIN, administrator=True)
+        await admission.list_revoked(GUILD + 1, ADMIN, administrator=True)
 
-    assert sorted(await asyncio.gather(update_admission(True), update_admission(True))) == [False, True]
     original = await citizens.register(GUILD, PLAYER)
     assert original.outcome is RegistrationOutcome.CREATED
     assert await wallet.balance(GUILD, PLAYER) == 250
-    assert await admission.list_allowed(GUILD, ADMIN, administrator=True) == (PLAYER,)
+    assert await admission.list_revoked(GUILD, ADMIN, administrator=True) == ()
 
     assert sorted(await asyncio.gather(
         update_admission(False, "Removed by staff"), update_admission(False, "Removed by staff"),
@@ -65,8 +64,11 @@ async def test_discord_admission_changes_persist_and_preserve_citizen_and_grant(
 
     after_restart = AdmissionService(PostgresAdmissionUnitOfWork(pg_engine), guild_id=GUILD)
     await after_restart.initialize((PLAYER,))
-    assert await after_restart.list_allowed(GUILD, ADMIN, administrator=True) == ()
-    assert await update_admission(True)
+    assert await after_restart.list_revoked(GUILD, ADMIN, administrator=True) == (PLAYER,)
+    with pytest.raises(CitizenshipAccessError, match=AccessDeniedReason.NOT_ALLOWED):
+        await citizens.register(GUILD, PLAYER)
+    assert sorted(await asyncio.gather(update_admission(True), update_admission(True))) == [False, True]
+    assert await after_restart.list_revoked(GUILD, ADMIN, administrator=True) == ()
     existing = await citizens.register(GUILD, PLAYER)
     assert existing.outcome is RegistrationOutcome.EXISTING
     assert existing.citizen == original.citizen
@@ -80,7 +82,6 @@ async def test_discord_admission_changes_persist_and_preserve_citizen_and_grant(
             ).order_by(AdmissionAuditRow.id),
         )).all()
     assert records == [
-        (ADMIN, PLAYER, True, "discord_administrator"),
         (ADMIN, PLAYER, False, "Removed by staff"),
         (ADMIN, PLAYER, True, "discord_administrator"),
     ]
@@ -107,4 +108,38 @@ async def test_admission_migration_only_downgrades_before_roster_initialization(
         async with pg_engine.begin() as connection:
             await connection.run_sync(downgrade)
     await admission.initialize((PLAYER,))
-    assert await admission.list_allowed(GUILD, ADMIN, administrator=True) == ()
+    assert await admission.list_revoked(GUILD, ADMIN, administrator=True) == ()
+
+
+async def test_open_upgrade_preserves_only_latest_revocations_per_guild(pg_engine):
+    def migrate(connection, upgrade):
+        config = Config(str(Path(__file__).resolve().parents[2] / "alembic.ini"))
+        config.attributes["connection"] = connection
+        if upgrade:
+            command.upgrade(config, "head")
+        else:
+            command.downgrade(config, "0053_campaigns")
+
+    async with pg_engine.begin() as connection:
+        await connection.run_sync(migrate, False)
+        await connection.execute(text("INSERT INTO admission_rosters VALUES (1), (2)"))
+        await connection.execute(text("INSERT INTO admitted_users VALUES (1, 21), (1, 22)"))
+        await connection.execute(text('''
+            INSERT INTO admission_audit_events
+                (discord_guild_id, actor_discord_user_id, target_discord_user_id, allowed, reason, occurred_at)
+            VALUES (1, 4, 20, true, 'grant', now()), (1, 4, 20, false, 'revoke', now()),
+                   (1, 4, 21, false, 'revoke', now()), (1, 4, 21, true, 'restore', now())
+        '''))
+        await connection.run_sync(migrate, True)
+
+    service = AdmissionService(PostgresAdmissionUnitOfWork(pg_engine), guild_id=1)
+    await service.initialize((20,))
+    assert await service.list_revoked(1, ADMIN, administrator=True) == (20,)
+    with pytest.raises(CitizenshipAccessError):
+        await service.authorize(1, 20)
+    for uid in (21, 22, 23):
+        await service.authorize(1, uid)
+    await AdmissionService(PostgresAdmissionUnitOfWork(pg_engine), guild_id=2).authorize(2, 20)
+    assert await service.set_allowed(1, ADMIN, administrator=True, target_user_id=23, allowed=False, reason="before join")
+    with pytest.raises(CitizenshipAccessError):
+        await service.authorize(1, 23)

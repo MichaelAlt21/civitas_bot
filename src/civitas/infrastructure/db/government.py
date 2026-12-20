@@ -109,6 +109,19 @@ def _impeachment(
 
 
 class PostgresGovernmentRepository(PostgresPrivateJobRepository):
+    async def occupation(self, guild: int, actor: int, at: datetime):
+        from civitas.app.profile import Occupation
+
+        row = (await self._session.execute(text("""
+            SELECT EXISTS(SELECT FROM civic_mandates WHERE guild_id=:g AND citizen_id=:a
+                     AND role='JUDGE' AND starts_at<=:at AND ends_at>:at),
+                   EXISTS(SELECT FROM civic_mandates WHERE guild_id=:g AND citizen_id=:a
+                     AND role='PROSECUTOR' AND starts_at<=:at AND ends_at>:at),
+                   job.name_ru, job.name_en
+              FROM (SELECT 1) base LEFT JOIN active_occupations job ON job.guild_id=:g AND job.citizen_id=:a
+        """), dict(g=guild, a=actor, at=at))).one()
+        return Occupation(*row)
+
     async def list_verified_citizens(self, guild_id: int) -> tuple[Citizen, ...]:
         rows = await self._session.scalars(
             select(CitizenRow).where(
@@ -121,12 +134,13 @@ class PostgresGovernmentRepository(PostgresPrivateJobRepository):
         rows = await self._session.scalars(
             select(CitizenRow)
             .join(GuildRow, GuildRow.id == CitizenRow.guild_id)
-            .join(
+            .outerjoin(
                 AdmittedUserRow,
                 (AdmittedUserRow.discord_guild_id == GuildRow.discord_guild_id)
                 & (AdmittedUserRow.discord_user_id == CitizenRow.discord_user_id),
             )
-            .where(CitizenRow.guild_id == guild_id, CitizenRow.status == CitizenStatus.VERIFIED.value)
+            .where(CitizenRow.guild_id == guild_id, CitizenRow.status == CitizenStatus.VERIFIED.value,
+                   AdmittedUserRow.allowed.is_not(False))
             .order_by(CitizenRow.id)
         )
         return tuple(_to_citizen(row) for row in rows)

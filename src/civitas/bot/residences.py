@@ -8,7 +8,9 @@ from discord import app_commands
 from civitas.app.citizens import CitizenshipAccessError
 from civitas.app.residences import ResidenceError, SLOTS, THEMES
 
+from .history import screen
 from .controls import Actions, confirm_action
+from .panel import defer_reply
 from .lighting import lighting
 from .localization import command_description, message
 from .property_library import listing_name, localized, piece_art
@@ -35,7 +37,7 @@ def add_residences(assets, service):
     def respond(action):
         @wraps(action)
         async def run(click, *args, **kwargs):
-            await click.response.defer(ephemeral=True, thinking=True)
+            await defer_reply(click)
             try:
                 await action(click, *args, **kwargs)
                 return
@@ -48,6 +50,7 @@ def add_residences(assets, service):
             await send_private_lines(click, error_text, view=panel)
         return run
 
+    @screen
     @respond
     async def directory(click, *, page=1):
         addresses = await service.homes.addresses(click.guild_id, click.user.id)
@@ -66,6 +69,7 @@ def add_residences(assets, service):
         panel.button("ui.catalog", assets.get_command("catalog").callback)
         await send_private_lines(click, *lines, title=_text(click, "title"), view=panel)
 
+    @screen
     @respond
     async def collection(click, *, page=1):
         pieces = await service.homes.collection(click.guild_id, click.user.id)
@@ -83,6 +87,7 @@ def add_residences(assets, service):
         await send_private_lines(click, *(lines or [_text(click, "no_pieces")]),
                                  title=_text(click, "collection"), view=panel)
 
+    @screen
     @respond
     async def inspect(click, item_id, *, home_id=None, page=1):
         panel = Actions(click)
@@ -105,6 +110,7 @@ def add_residences(assets, service):
             draw=partial(exhibit_card, click.locale, piece_art(original), p.name, p.id, date, p.transfers),
         )
 
+    @screen
     @respond
     async def open_room(click, home_id, *, mode="room", slot=None, page=1):
         await render(click, home_id, mode, slot, page)
@@ -223,4 +229,5 @@ def add_residences(assets, service):
         else:
             await open_room(interaction, home_id)
 
+    homes.extras["collection"] = collection
     return homes

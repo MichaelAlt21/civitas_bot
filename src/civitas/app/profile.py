@@ -13,7 +13,17 @@ from civitas.domain.government import OfficeKind, OfficeTerm
 from civitas.domain.market import Company
 
 
+@dataclass(frozen=True, slots=True)
+class Occupation:
+    judge: bool = False
+    prosecutor: bool = False
+    job_ru: str | None = None
+    job_en: str | None = None
+
+
 class ProfileRepository(Protocol):
+    async def occupation(self, guild: int, actor: int, at: datetime) -> Occupation: ...
+
     async def get_profile(self, guild_id: int, user_id: int) -> Citizen | None: ...
 
     async def list_offices(self, guild_id: int, at: datetime) -> tuple[OfficeTerm, ...]: ...
@@ -32,14 +42,29 @@ class ProfileDetails:
     companies: tuple[str, ...] = ()
     assets: tuple[str, ...] = ()
     terms: tuple[OfficeTerm, ...] = ()
+    occupation: Occupation = Occupation()
+
+    def main_role(self) -> str | None:
+        if OfficeKind.PRESIDENT in self.offices:
+            return "profile.office.president"
+        if self.occupation.judge:
+            return "desk.judge"
+        if OfficeKind.PARLIAMENT in self.offices:
+            return "profile.office.parliament"
+        if self.occupation.prosecutor:
+            return "desk.prosecutor"
+        if self.companies:
+            return "profile.owner"
+        return None
 
 
 class ProfileService:
     def __init__(
         self, unit_of_work: Callable[[], AbstractAsyncContextManager[ProfileRepository]],
-        *, authorize: Authorizer,
+        *, authorize: Authorizer, clock: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
         self._unit_of_work = unit_of_work
+        self._clock = clock
         self._authorize = as_async_authorizer(authorize)
 
     async def get_profile(self, guild_id: int | None, user_id: int) -> ProfileDetails | None:
@@ -49,7 +74,10 @@ class ProfileService:
             citizen = await repository.get_profile(guild_id, user_id)
             if citizen is None:
                 return None
-            terms = await repository.list_offices(citizen.guild_id, datetime.now(UTC)) if citizen.status == CitizenStatus.VERIFIED else ()
+            at = self._clock()
+            active = citizen.status == CitizenStatus.VERIFIED
+            terms = await repository.list_offices(citizen.guild_id, at) if active else ()
+            occupation = await repository.occupation(citizen.guild_id, citizen.id, at) if active else Occupation()
             companies = await repository.list_owned_companies(citizen.guild_id, citizen.id)
             assets = await repository.list_owned_assets(citizen.guild_id, citizen.id, None, 5)
         return ProfileDetails(
@@ -58,4 +86,5 @@ class ProfileService:
             tuple(company.name for company in companies[:5]),
             tuple(asset.name for asset in assets),
             tuple(term for term in terms if term.holder_citizen_id == citizen.id),
+            occupation,
         )

@@ -13,12 +13,14 @@ from typing import TYPE_CHECKING
 import discord
 from discord import app_commands
 
-from .controls import Actions
+from .history import screen
+from .controls import Actions, navigation
+from .panel import defer_reply, reply, via_menu
 from .finance_art import treasury as treasury_chart
 from .graphics import artwork, attach_image
 from .localization import command_description, message
 
-from .responses import navigation, proportion_bar, via_menu
+from .responses import proportion_bar
 
 if TYPE_CHECKING:
     from civitas.app.reports import ReportService
@@ -72,6 +74,8 @@ def _report_embed(
         embed.add_field(name=money_line("budget", report.budget_limit), value="\n".join(lines), inline=False)
     embed.add_field(name=label("activity"), inline=False, value="\n".join((
         money_line("total_issued", report.total_issued), money_line("starter_grants", report.starter_grants),
+        *((money_line("exchange_issued", report.exchange_issued), money_line("exchange_removed", report.exchange_removed))
+          if report.exchange_issued or report.exchange_removed else ()),
         f"{label('transactions')} · {report.transaction_count}", f"{label('orders')} · {report.settled_orders}",
         f"{label('asset_count')} · {report.asset_purchases}",
     )))
@@ -90,21 +94,23 @@ def add_report_commands(
 
     @treasury.command(name="report", description=command_description("treasury.report"))
     @app_commands.describe(previous=command_description("treasury.report.previous"))
+    @screen
     async def report(interaction: discord.Interaction, previous: bool = False) -> None:
         if interaction.guild_id != guild_scope.id:
             await interaction.response.send_message(message(interaction.locale, "access.wrong_guild"), ephemeral=True)
             return
         private = via_menu(interaction)
-        await interaction.response.defer(thinking=True, **({"ephemeral": True} if private else {}))
+        await defer_reply(interaction, private=private)
         snapshot = await service.get_report(interaction.guild_id, previous=previous)
         embed = _report_embed(snapshot, currency_symbol, interaction.locale)
         files = await artwork(interaction, embed, partial(treasury_chart, interaction.locale, snapshot, currency_symbol))
         panel = Actions(interaction, public=not private)
         panel.button("art.this_week" if previous else "art.previous", partial(report.callback, previous=not previous))
-        await interaction.followup.send(
-            embed=embed, allowed_mentions=_NO_MENTIONS, view=navigation(interaction, panel), **files,
-            **({"ephemeral": True} if private else {}),
-        )
+        options = dict(embed=embed, allowed_mentions=_NO_MENTIONS, view=navigation(interaction, panel), **files)
+        if private:
+            await reply(interaction, deferred=True, **options)
+        else:
+            await interaction.followup.send(**options)
 
 
 async def _send_report(

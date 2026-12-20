@@ -7,6 +7,7 @@ import discord
 
 from civitas.app.seasons import conditions
 
+from .history import screen
 from .controls import Actions, Field, Form
 from .fireworks import fireworks, postcard
 from .localization import command_description, message
@@ -34,6 +35,7 @@ def _date(loc, entry, today):
 
 def add_calendar(group, service, respond, projects):
     @group.command(name="calendar", description=command_description("city.calendar"))
+    @screen
     async def calendar(interaction: discord.Interaction):
         async with respond(interaction):
             await overview(interaction)
@@ -47,8 +49,7 @@ def add_calendar(group, service, respond, projects):
         view = Actions(click)
 
         async def select(choice, index):
-            async with respond(choice):
-                await detail(choice, entries[index].kind)
+            await open_holiday(choice, entries[index].kind)
 
         view.select("fest.choose", [(i, f"{_date(loc, e, today)} · {_name(loc, e)}") for i, e in enumerate(entries)],
                     select)
@@ -66,6 +67,11 @@ def add_calendar(group, service, respond, projects):
         if _admin(click):
             lines.append(message(loc, "fest.edit_hint"))
         await reply(click, *lines, title=message(loc, "ui.calendar"), view=view)
+
+    @screen
+    async def open_holiday(click, kind):
+        async with respond(click):
+            await detail(click, kind)
 
     async def detail(click, kind):
         loc = click.locale
@@ -101,6 +107,7 @@ def add_calendar(group, service, respond, projects):
                 view.confirm("fest.disable", message(loc, "fest.confirm", name=title), save)
         await reply(click, *lines, title=title, view=view, draw=draw)
 
+    @screen
     async def show(click):
         async with respond(click):
             view = Actions(click)

@@ -17,6 +17,9 @@ from civitas.app.court_appeals import CourtAppealService
 from civitas.app.court_cases import CourtCaseService
 from civitas.app.government import ElectionRules, GovernmentService
 from civitas.app.careers import CareerService
+from civitas.app.exchange import ExchangeService
+from civitas.bot.exchange import add_exchange
+from civitas.infrastructure.db.exchange import ExchangeUnitOfWork
 from civitas.app.city import CityService
 from civitas.app.jobs import JobService, JobsRules
 from civitas.app.law import ActKind, LawService
@@ -141,13 +144,15 @@ async def run_bot(settings: Settings) -> None:
         )
         bot.city_utc_offset = settings.city_utc_offset
         bot.guide_staff = {
+            "admin exchange": settings.technical_operator_ids,
+            "admin cases": settings.technical_operator_ids,
             "admin audit": settings.technical_operator_ids,
             "admin maintenance": settings.technical_operator_ids,
             "jobs staff": settings.jobs.reviewer_ids if settings.jobs else frozenset(),
             "assets staff": settings.asset_issuer_ids,
             "election commission": settings.government.commissioner_ids if settings.government else frozenset(),
         }
-        maintenance = audit = None
+        maintenance = audit = operator_policy = None
         if settings.technical_operator_ids:
             operator_policy = AdminOperatorPolicy(
                 discord_guild_id=settings.guild_id, operator_user_ids=settings.technical_operator_ids,
@@ -156,15 +161,21 @@ async def run_bot(settings: Settings) -> None:
                 PostgresMaintenanceUnitOfWork(engine), operator_policy=operator_policy, guild_id=settings.guild_id,
             )
             audit = AdminAuditService(PostgresAdminAuditUnitOfWork(engine), operator_policy=operator_policy)
+        court_cases = None
+        if government_settings is not None:
+            court_cases = CourtCaseService(
+                PostgresCourtCaseUnitOfWork(engine), guild_id=settings.guild_id, operator_policy=operator_policy,
+            )
         add_admin_commands(
             bot.tree, guild_scope=bot.guild_scope, admission_service=admission, presentation_service=presentation,
             maintenance_service=maintenance, audit_service=audit,
+            case_service=court_cases if operator_policy else None,
         )
         receipts = None
         if wallet is not None:
             receipts = ReceiptService(unit_of_work, guild_id=settings.guild_id, authorize=service.authorize)
             add_receipt_commands(bot.tree, guild_scope=bot.guild_scope, service=receipts, currency_symbol=currency_symbol)
-        careers = None
+        careers = exchange = None
         job_settings = settings.jobs
         if job_settings is not None:
             job_rules = JobsRules(
@@ -194,7 +205,20 @@ async def run_bot(settings: Settings) -> None:
                 job_service=jobs,
                 currency_symbol=currency_symbol,
             )
-            add_careers(bot.tree.get_command("jobs", guild=bot.guild_scope), careers, currency_symbol)
+            jobs_group = bot.tree.get_command("jobs", guild=bot.guild_scope)
+            add_careers(jobs_group, careers, currency_symbol)
+        if wallet is not None:
+            if job_settings is None:
+                from discord import app_commands
+                from civitas.bot.localization import command_description
+
+                jobs_group = app_commands.Group(name="jobs", description=command_description("jobs"))
+                bot.tree.add_command(jobs_group, guild=bot.guild_scope)
+            exchange = ExchangeService(ExchangeUnitOfWork(engine), guild_id=settings.guild_id,
+                                       operators=settings.technical_operator_ids, rules=settings.dice_rules,
+                                       offset=settings.city_utc_offset)
+            add_exchange(jobs_group, bot.tree.get_command("admin", guild=bot.guild_scope) if operator_policy else None,
+                         exchange, currency_symbol, companies=settings.market is not None)
         market_settings = settings.market
         if market_settings is not None and funding is not None:
             market = MarketService(
@@ -227,7 +251,8 @@ async def run_bot(settings: Settings) -> None:
                 private_jobs_service=private_jobs,
                 currency_symbol=currency_symbol,
             )
-        if funding is not None and (settings.asset_issuer_ids or settings.asset_resale_tax_bp is not None):
+        # Wallet holders can receive d20 collectibles even without a state issuer.
+        if funding is not None:
             assets = AssetService(
                 unit_of_work,
                 guild_id=settings.guild_id,
@@ -278,7 +303,6 @@ async def run_bot(settings: Settings) -> None:
         add_report_commands(bot.tree, guild_scope=bot.guild_scope, service=reports, currency_symbol=currency_symbol)
         government = None
         court_appeals = None
-        court_cases = None
         if government_settings is not None:
             government = GovernmentService(
                 unit_of_work, guild_id=settings.guild_id, authorize=service.authorize,
@@ -297,7 +321,6 @@ async def run_bot(settings: Settings) -> None:
                 bot.tree, guild_scope=bot.guild_scope, government_service=government, court_service=court,
                 prosecutor_service=prosecutor, senate_seats=government_settings.parliament_seats,
             )
-            court_cases = CourtCaseService(PostgresCourtCaseUnitOfWork(engine), guild_id=settings.guild_id)
             add_court_commands(
                 bot.tree, guild_scope=bot.guild_scope,
                 service=court,
@@ -328,6 +351,7 @@ async def run_bot(settings: Settings) -> None:
             run_membership_sync(bot, unit_of_work, service, guild_id=settings.guild_id, enabled=settings.track_membership),
             run_receipt_publisher(bot, receipts),
             run_payroll(bot, careers),
+            run_payroll(bot, exchange),
             run_court_fines(bot, court_appeals),
             run_custody_role_sync(bot, court_cases, guild_id=settings.guild_id, get_role_id=custody_role_id),
             run_report_publisher(

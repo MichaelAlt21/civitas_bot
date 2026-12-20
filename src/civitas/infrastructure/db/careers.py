@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from civitas.app.careers import CareerError, Catalog, Employment, Position, Terms
 
+from .admission import PostgresAdmissionRepository
 from .jobs import PostgresJobsRepository
 
 
@@ -18,9 +19,28 @@ class CareerRepository(PostgresJobsRepository):
         return await self._session.execute(text(query), params)
 
     async def admitted(self, guild_id, user_id):
-        return bool((await self._query("""
-            SELECT 1 FROM admitted_users WHERE discord_guild_id=:guild AND discord_user_id=:uid FOR SHARE
-        """, guild=Decimal(guild_id), uid=Decimal(user_id))).scalar())
+        return await PostgresAdmissionRepository(self._session).is_allowed(guild_id, user_id, lock=True)
+
+    async def official(self, guild, actor, now):
+        return (await self._query("""
+            SELECT EXISTS(SELECT FROM civic_mandates WHERE guild_id=:g AND citizen_id=:a
+                         AND starts_at<=:now AND ends_at>:now)
+        """, g=guild, a=actor, now=now)).scalar_one()
+
+    async def staff_job(self, actor):
+        return (await self._query("""
+            SELECT EXISTS(SELECT FROM staff_terms WHERE citizen_id=:a AND ended_at IS NULL)
+        """, a=actor)).scalar_one()
+
+    async def release_officials(self, guild, now):
+        await self._query("""
+            UPDATE career_terms t SET ended_at=x.stop FROM (
+              SELECT j.id, greatest(j.started_at,min(m.starts_at)) stop
+                FROM career_terms j JOIN civic_mandates m ON m.citizen_id=j.citizen_id
+               WHERE j.guild_id=:g AND j.ended_at IS NULL AND m.starts_at<=:now AND m.ends_at>j.started_at
+               GROUP BY j.id
+            ) x WHERE x.id=t.id AND t.ended_at IS NULL
+        """, g=guild, now=now)
 
     async def start_catalog(self, guild):
         return (await self._query("""

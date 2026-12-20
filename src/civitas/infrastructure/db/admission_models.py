@@ -32,6 +32,7 @@ class AdmittedUserRow(Base):
         Numeric(20, 0), ForeignKey("admission_rosters.discord_guild_id"), primary_key=True,
     )
     discord_user_id: Mapped[Decimal] = mapped_column(Numeric(20, 0), primary_key=True)
+    allowed: Mapped[bool] = mapped_column(server_default="true")
 
 
 class AdmissionAuditRow(Base):

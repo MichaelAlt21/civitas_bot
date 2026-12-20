@@ -275,7 +275,7 @@ async def test_new_elections_and_tied_repeats_require_current_admission_and_veri
     old_voters = (RECORDER, REVIEWER, SECOND_REVIEWER, ORDINARY, RUNNER_UP, WINNER)
     unregistered = 15
     admission = AdmissionService(PostgresAdmissionUnitOfWork(pg_engine), guild_id=GUILD)
-    await admission.initialize((*old_voters, unregistered))
+    await admission.initialize((unregistered,))
     citizens = CitizensService(unit_of_work, guild_id=GUILD, authorize_admission=admission.authorize)
     current_service = GovernmentService(
         unit_of_work, guild_id=GUILD, authorize=citizens.authorize,

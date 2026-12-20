@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from functools import partial
 from datetime import UTC, datetime, timedelta
@@ -12,11 +13,13 @@ from civitas.app.citizens import CitizensService, CitizenshipAccessError
 from civitas.domain.citizens import CitizenStatus
 from civitas.domain.ledger import LedgerError, LedgerErrorReason
 
-from .controls import Actions
+from .history import screen
+from .controls import Actions, show_prompt
+from .panel import defer_reply, replacement
 from .graphics import cards_enabled, document
 from .responses import proportion_bar, send_private_lines
 from .guide import show_guide
-from .localization import CommandTranslator, command_description, message
+from .localization import CommandTranslator, command_description, language_for_locale, message
 from .menu import show_menu
 from .portraits import passport_images
 from .property_library import listing_name
@@ -37,16 +40,13 @@ async def _report_interaction_error(interaction: discord.Interaction, error: Exc
         logger.error("Ошибка выполнения команды Civitas (%s)", type(error).__name__)
         reply = message(interaction.locale, "error.temporary")
     try:
-        if interaction.response.is_done():
-            await interaction.followup.send(reply, ephemeral=True)
-        else:
-            await interaction.response.send_message(reply, ephemeral=True)
+        await show_prompt(interaction, reply, deferred=interaction.response.is_done())
     except discord.HTTPException as response_error:
         logger.warning("Discord не принял ответ Civitas (HTTP %s)", response_error.status)
 
 
 async def _register_citizen(service: CitizensService, interaction: discord.Interaction) -> None:
-    await interaction.response.defer(ephemeral=True, thinking=True)
+    await defer_reply(interaction)
     locale = interaction.locale
     try:
         result = await service.register(interaction.guild_id, interaction.user.id)
@@ -66,7 +66,7 @@ async def _register_citizen(service: CitizensService, interaction: discord.Inter
     if cards_enabled(interaction):
         await send_private_lines(interaction, reply, title=message(locale, "menu.hub"))
     else:
-        await interaction.followup.send(reply, ephemeral=True)
+        await show_prompt(interaction, reply, deferred=True)
 
 
 class _RegistrationView(discord.ui.View):
@@ -86,10 +86,12 @@ class _RegistrationView(discord.ui.View):
 
     @discord.ui.button(style=discord.ButtonStyle.primary)
     async def register_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.stop()
         await _register_citizen(self._service, interaction)
 
     @discord.ui.button(style=discord.ButtonStyle.secondary)
     async def guide_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        self.stop()
         await self._open_guide(interaction)
 
     async def on_timeout(self) -> None:
@@ -128,6 +130,7 @@ class CivitasBot(discord.Client):
         self._symbol = currency_symbol
         self.tree = app_commands.CommandTree(self)
         self._command_ids: dict[str, int] = {}
+        self._menus: dict[tuple[int, int], discord.Interaction] = {}
         self.guide_staff: dict[str, frozenset[int]] = {}
         self.agenda_service = agenda_service
         self._add_citizen_commands(citizens_service, profile_service)
@@ -138,6 +141,32 @@ class CivitasBot(discord.Client):
                 wallet_service=wallet_service,
                 currency_symbol=currency_symbol,
             )
+
+    async def _replace_previous_menu(self, opening: discord.Interaction) -> None:
+        # A fresh slash command requires its own response. Retire only our
+        # previous private /menu in this channel, after the new one succeeded.
+        key = (opening.user.id, opening.channel_id)
+        previous = self._menus.get(key)
+        if previous and previous.id >= opening.id:
+            if previous.id == opening.id:
+                return
+            previous = opening  # A newer command finished rendering first.
+        else:
+            self._menus[key] = opening
+            identifier = opening.id
+
+            def forget():
+                active = self._menus.get(key)
+                if active and active.id == identifier:
+                    del self._menus[key]
+
+            lifetime = (opening.expires_at - discord.utils.utcnow()).total_seconds()
+            asyncio.get_running_loop().call_later(max(0, lifetime), forget)
+        if previous and not previous.is_expired():
+            try:
+                await previous.delete_original_response()
+            except discord.HTTPException as error:
+                logger.debug("Previous menu unavailable (HTTP %s)", error.status)
 
     async def setup_hook(self) -> None:
         await self.tree.set_translator(CommandTranslator())
@@ -160,18 +189,18 @@ class CivitasBot(discord.Client):
             name="start", description=command_description("start"), guild=self.guild_scope
         )
         async def start(interaction: discord.Interaction) -> None:
-            await interaction.response.defer(ephemeral=True, thinking=True)
+            await defer_reply(interaction)
             try:
                 await service.authorize(interaction.guild_id, interaction.user.id)
             except CitizenshipAccessError as error:
-                await interaction.edit_original_response(
+                await interaction.edit_original_response(**replacement(
                     content=message(interaction.locale, f"access.{error.reason.value}"),
-                )
+                ))
                 return
-            await interaction.edit_original_response(
+            await interaction.edit_original_response(**replacement(
                 content=message(interaction.locale, "start.welcome"),
                 view=_RegistrationView(service, interaction, help_command.callback),
-            )
+            ))
 
         @citizen.command(name="register", description=command_description("register"))
         async def register(interaction: discord.Interaction) -> None:
@@ -180,8 +209,9 @@ class CivitasBot(discord.Client):
         @self.tree.command(
             name="profile", description=command_description("profile"), guild=self.guild_scope
         )
+        @screen
         async def profile(interaction: discord.Interaction) -> None:
-            await interaction.response.defer(ephemeral=True, thinking=True)
+            await defer_reply(interaction)
             try:
                 details = None
                 if profile_service is None:
@@ -190,8 +220,8 @@ class CivitasBot(discord.Client):
                     details = await profile_service.get_profile(interaction.guild_id, interaction.user.id)
                     record = details.citizen if details else None
             except CitizenshipAccessError as error:
-                await interaction.followup.send(
-                    message(interaction.locale, f"access.{error.reason.value}"), ephemeral=True
+                await show_prompt(
+                    interaction, message(interaction.locale, f"access.{error.reason.value}"), deferred=True
                 )
                 return
 
@@ -203,9 +233,23 @@ class CivitasBot(discord.Client):
                 registered = record.joined_at.astimezone(UTC).strftime("%d.%m.%Y")
                 reply = message(locale, "profile.registry", number=f"{record.id:06d}", date=registered)
                 reply += "\n" + message(locale, "profile.status", status=status)
+            primary = ""
             if details is not None:
+                occupation = details.occupation
+                job = occupation.job_ru if language_for_locale(locale) == "ru" else occupation.job_en
+                role = details.main_role()
+                primary = message(locale, role) if role else job or ""
+                roles = [message(locale, f"profile.office.{office.value.lower()}") for office in details.offices]
+                if occupation.judge:
+                    roles.append(message(locale, "desk.judge"))
+                if occupation.prosecutor:
+                    roles.append(message(locale, "desk.prosecutor"))
+                if details.companies:
+                    roles.append(message(locale, "profile.owner"))
+                if job and not (details.offices or occupation.judge or occupation.prosecutor):
+                    roles.append(job)
                 sections = (
-                    ("offices", tuple(message(locale, f"profile.office.{office.value.lower()}") for office in details.offices)),
+                    ("offices", roles),
                     ("companies", details.companies),
                     ("assets", tuple(listing_name(name, locale) for name in details.assets)),
                 )
@@ -213,7 +257,7 @@ class CivitasBot(discord.Client):
                     shown = ", ".join(discord.utils.escape_markdown(name) for name in values) or message(locale, "profile.none")
                     reply += "\n" + message(locale, f"profile.{key}", values=shown)
             if not cards_enabled(interaction):
-                await interaction.followup.send(reply, ephemeral=True)
+                await show_prompt(interaction, reply, deferred=True)
                 return
             if record is None:
                 view = Actions(interaction)
@@ -221,12 +265,11 @@ class CivitasBot(discord.Client):
                 await send_private_lines(interaction, reply, view=view)
                 return
             avatar, emblem = await passport_images(interaction)
-            offices = ", ".join(message(locale, f"profile.office.{o.value.lower()}") for o in details.offices) if details else ""
             card_status = message(locale, "art.inactive") if record.status == CitizenStatus.LEFT else status
             fields = (
                 (message(locale, "art.identity"), card_status),
                 (message(locale, "art.date"), registered),
-                (message(locale, "art.office"), offices or "—"),
+                (message(locale, "art.office"), primary or "—"),
             )
             view = Actions(interaction)
             if self._wallet_service and record.status == CitizenStatus.VERIFIED:
@@ -249,6 +292,9 @@ class CivitasBot(discord.Client):
                 group = self.tree.get_command(root, guild=self.guild_scope)
                 if group and group.get_command(name):
                     view.button(key, group.get_command(name).callback)
+            jobs = self.tree.get_command("jobs", guild=self.guild_scope)
+            if jobs and (quick := jobs.get_command("quick")):
+                view.button("dice.title", quick.callback, style=discord.ButtonStyle.success, row=3)
             await send_private_lines(
                 interaction, reply, title=message(locale, "art.passport"), view=view,
                 draw=partial(document, locale, "passport", record.id, interaction.user.display_name, fields, avatar, emblem=emblem),
@@ -257,6 +303,9 @@ class CivitasBot(discord.Client):
         @self.tree.command(name="menu", description=command_description("menu"), guild=self.guild_scope)
         async def menu(interaction: discord.Interaction) -> None:
             await show_menu(interaction, self.tree, self.guild_scope, self.guide_staff, self.agenda_service)
+            if (getattr(interaction, "type", None) is discord.InteractionType.application_command
+                    and interaction.guild_id == self.guild_scope.id):
+                await self._replace_previous_menu(interaction)
 
         @self.tree.command(name="help", description=command_description("help"), guild=self.guild_scope)
         async def help_command(interaction: discord.Interaction) -> None:

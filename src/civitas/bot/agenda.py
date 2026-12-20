@@ -82,8 +82,10 @@ def diagnostics(locale, report: Diagnostics) -> str:
         message(locale, "desk.people", commission=str(report.commissioners), reviewers=str(report.reviewers),
                 arbiters=str(report.arbiters)),
         message(locale, "desk.pending", disputes=str(report.disputes), late=str(report.overdue_jobs),
-                appeals=str(report.appeals)),
+                appeals=str(report.appeals), cases=str(report.open_cases)),
     ]
+    if report.open_cases and not report.judge_appointed:
+        lines.append(message(locale, "desk.no_judge"))
     if report.commissioners < 2:
         lines.append(message(locale, "desk.shortage"))
     if report.disputes and not report.arbiters:

@@ -14,7 +14,9 @@ from civitas.app.careers import CareerError, CareerService, Terms, allocation, w
 from civitas.app.jobs import JobError
 from civitas.domain.ledger import LedgerError
 
+from .history import screen
 from .controls import Actions, Field, Form
+from .panel import defer_reply
 from .job_art import profession, vacancies
 from .localization import command_description, language_for_locale, message
 from .responses import send_private_lines as reply
@@ -33,7 +35,7 @@ def _terms(ru, en, slots, daily, costs):
 def add_careers(jobs: app_commands.Group, service: CareerService, symbol: str):
     @asynccontextmanager
     async def respond(click):
-        await click.response.defer(ephemeral=True, thinking=True)
+        await defer_reply(click)
         try:
             yield
             return
@@ -73,6 +75,7 @@ def add_careers(jobs: app_commands.Group, service: CareerService, symbol: str):
 
         view.button(key, open_form, style=discord.ButtonStyle.primary)
 
+    @screen
     async def presets(click, index=None, *, release=None, page=1):
         async with respond(click):
             loc = click.locale
@@ -126,6 +129,7 @@ def add_careers(jobs: app_commands.Group, service: CareerService, symbol: str):
                 view.pages(partial(presets, index=index), page, len(options) > page*25)
             await reply(click, *lines, view=view)
 
+    @screen
     async def show(click, number=None, *, admin=False, page=1, mode="all"):
         async with respond(click):
             await render(click, number, admin=admin, page=page, mode=mode)
@@ -254,7 +258,7 @@ def add_careers(jobs: app_commands.Group, service: CareerService, symbol: str):
 
 
 @asynccontextmanager
-async def run_payroll(client, service: CareerService | None):
+async def run_payroll(client, service):
     if service is None:
         yield
         return

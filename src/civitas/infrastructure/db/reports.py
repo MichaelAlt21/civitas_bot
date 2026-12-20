@@ -64,6 +64,10 @@ _REPORT_TOTALS = text("""
                 AND tx_kind = 'STATE_CONTRACT_PAYOUT'), 0) AS contract_payouts,
             coalesce(sum(-delta) FILTER (WHERE account_kind = 'ISSUER' AND created_at >= :starts_at), 0)
                 AS total_issued,
+            coalesce(sum(-delta) FILTER (WHERE tx_kind='D20_REWARD' AND account_kind='ISSUER'
+                AND created_at>=:starts_at), 0) AS exchange_issued,
+            coalesce(sum(delta) FILTER (WHERE tx_kind IN ('D20_PENALTY','IMPORT_PURCHASE') AND account_kind='ISSUER'
+                AND created_at>=:starts_at), 0) AS exchange_removed,
             coalesce(sum(-delta) FILTER (WHERE account_kind = 'ISSUER' AND created_at >= :starts_at
                 AND tx_kind = 'STARTER_GRANT'), 0) AS starter_grants,
             coalesce(sum(delta) FILTER (WHERE account_kind = 'ESCROW'), 0) AS open_escrow
@@ -172,6 +176,7 @@ class PostgresReportRepository(PostgresTreasuryRepository):
                              - row["treasury_issuance"]),
             npc_payouts=int(row["npc_payouts"]), contract_payouts=int(row["contract_payouts"]),
             other_expenses=int(row["expenses"] - row["npc_payouts"] - row["contract_payouts"]),
+            exchange_issued=int(row["exchange_issued"]), exchange_removed=int(row["exchange_removed"]),
             total_issued=int(row["total_issued"]), starter_grants=int(row["starter_grants"]),
             transaction_count=int(row["transaction_count"]), settled_orders=int(row["settled_orders"]),
             asset_purchases=int(row["asset_purchases"]), open_escrow=int(row["open_escrow"]),

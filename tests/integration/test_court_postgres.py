@@ -8,11 +8,12 @@ import pytest
 import pytest_asyncio
 from alembic import command
 from alembic.config import Config
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy import insert
 from sqlalchemy import text
 from test_postgres_restore import restore_database
 
+from civitas.app.admin_operators import AdminOperatorPolicy
 from civitas.app.admission import AdmissionService
 from civitas.app.citizens import CitizensService, CitizenshipAccessError
 from civitas.app.court import CourtError, CourtErrorReason, CourtService
@@ -382,6 +383,104 @@ async def test_only_prosecutor_can_file_charge_under_confirmed_law_in_force_at_e
     assert (await appeals.file(GUILD, CERTIFIER, conflicted.id)).case_id == conflicted.id
     with pytest.raises(CourtAppealError, match="^conflict_of_interest$"):
         await appeals.open(GUILD, CERTIFIER, conflicted.id, source_url="https://poll.example.test/conflict")
+
+
+def operator_docket(engine, clock):
+    return CourtCaseService(
+        PostgresCourtCaseUnitOfWork(engine), guild_id=GUILD, clock=clock,
+        operator_policy=AdminOperatorPolicy(discord_guild_id=GUILD, operator_user_ids={PRESIDENT, 909}),
+    )
+
+
+async def test_operator_closes_own_case_during_vacancy_once(pg_engine, elected_offices):
+    _, clock = elected_offices
+    cases = operator_docket(pg_engine, clock)
+    case = await cases.file_civil(GUILD, PRESIDENT, respondent_user_id=CERTIFIER,
+                                  statement="Private evidence", idempotency_key="test-claim")
+    details = await cases.operator_case(GUILD, 909, case.id)
+    assert (details,) == await cases.operator_cases(GUILD, PRESIDENT)
+    assert isinstance(details, CaseSummary) and "evidence" not in str(details)
+    with pytest.raises(CourtCaseError, match="operator_required"):
+        await cases.operator_cases(GUILD, CERTIFIER)
+    with pytest.raises(CourtCaseError, match="operator_required"):
+        await cases.close_case(GUILD, CERTIFIER, case.id, reason="not authorized", expected_hearing_at=None)
+    with pytest.raises(CitizenshipAccessError):
+        await cases.close_case(GUILD + 1, PRESIDENT, case.id, reason="wrong guild", expected_hearing_at=None)
+    for invalid in (" ", "a" * 201, "a\nb"):
+        with pytest.raises(CourtCaseError, match="invalid_reason"):
+            await cases.close_case(GUILD, PRESIDENT, case.id, reason=invalid, expected_hearing_at=None)
+    clock.now += timedelta(minutes=2)
+    result = await asyncio.gather(*[
+        cases.close_case(GUILD, PRESIDENT, case.id, reason="Test claim", expected_hearing_at=None) for _ in range(2)
+    ], return_exceptions=True)
+    assert result.count(None) == 1
+    assert [e.reason for e in result if isinstance(e, CourtCaseError)] == [CourtCaseErrorReason.CLOSED]
+    assert not await cases.operator_cases(GUILD, 909)
+    archived, private = await cases.case(GUILD, OBSERVER, case.id)
+    assert not private and archived.closed_at == clock.now and archived.closure_reason == "Test claim"
+    assert archived == (await cases.list_cases(GUILD))[0]
+    assert not archived.merits_outcome and not archived.administrative_outcome
+    async with PostgresAdminAuditUnitOfWork(pg_engine)() as repo:
+        entries = await repo.list_admin_audit(GUILD, limit=50, offset=0)
+    assert [(e.actor_discord_user_id, e.subject_id) for e in entries if e.action == "court.close"] == [(PRESIDENT, case.id)]
+    assert "Private evidence" not in str(entries)
+    with pytest.raises(DBAPIError):
+        async with pg_engine.begin() as connection:
+            await connection.execute(text("DELETE FROM court_case_closures WHERE case_id=:number"), {"number": case.id})
+    with pytest.raises(DBAPIError, match="case already closed"):
+        async with pg_engine.begin() as connection:
+            await connection.execute(text("""
+                INSERT INTO court_case_recusals (guild_id, case_id, case_kind, actor_id, role, recused_at)
+                SELECT guild_id, id, kind, filer_citizen_id, 'JUDGE', filed_at FROM court_cases WHERE id=:number
+            """), {"number": case.id})
+
+
+async def test_closure_rechecks_hearing_and_serializes_with_ruling(pg_engine, court_docket):
+    cases, clock = court_docket
+    operator = operator_docket(pg_engine, clock)
+    for mode in ("closed", "decided", "race"):
+        case = await cases.file_civil(GUILD, PRESIDENT, respondent_user_id=CERTIFIER,
+                                      statement="Claim", idempotency_key=mode)
+        hearing = clock.now + timedelta(hours=1)
+        await cases.schedule_hearing(GUILD, NOMINEE, case.id, hearing_at=hearing.isoformat(),
+                                     idempotency_key=f"hearing-{mode}")
+        with pytest.raises(CourtCaseError, match="hearing_changed"):
+            await operator.close_case(GUILD, 909, case.id, reason="Duplicate", expected_hearing_at=None)
+        clock.now = hearing + timedelta(minutes=1)
+
+        async def close():
+            await operator.close_case(GUILD, 909, case.id, reason="Duplicate", expected_hearing_at=hearing)
+
+        async def decide():
+            await cases.decide_merits(GUILD, NOMINEE, case.id, outcome=MeritsOutcome.GRANTED,
+                                      reason="Decision", idempotency_key=f"decision-{mode}")
+
+        if mode == "closed":
+            await close()
+            assert not (await cases.case_access(GUILD, NOMINEE, case.id))[2]
+            assert not await cases.recusal_options(GUILD, NOMINEE, case.id)
+            with pytest.raises(CourtCaseError, match="closed"):
+                await decide()
+            with pytest.raises(CourtCaseError, match="closed"):
+                await cases.schedule_hearing(GUILD, NOMINEE, case.id,
+                                             hearing_at=(clock.now + timedelta(hours=1)).isoformat(),
+                                             idempotency_key="stale")
+        elif mode == "decided":
+            await decide()
+            with pytest.raises(CourtCaseError, match="already_decided"):
+                await close()
+            with pytest.raises(DBAPIError, match="case already decided"):
+                async with pg_engine.begin() as connection:
+                    await connection.execute(text("""
+                        INSERT INTO court_case_closures
+                            (guild_id, case_id, case_filed_at, closed_at, operator_discord_user_id, reason)
+                        SELECT guild_id, id, filed_at, filed_at, 909, 'Invalid' FROM court_cases WHERE id=:number
+                    """), {"number": case.id})
+        else:
+            outcomes = await asyncio.gather(close(), decide(), return_exceptions=True)
+            assert outcomes.count(None) == 1 and sum(isinstance(o, CourtCaseError) for o in outcomes) == 1
+        archived, _ = await cases.case(GUILD, OBSERVER, case.id)
+        assert (archived.closed_at is None) != (archived.merits_outcome is None)
 
 
 async def test_civil_case_statement_stays_private_and_only_disinterested_judge_sets_hearing(court_docket):

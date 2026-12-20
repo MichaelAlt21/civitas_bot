@@ -12,6 +12,7 @@ from civitas.app.districts import DistrictError
 from civitas.app.treasury import TreasuryService
 from civitas.domain.treasury import ContractStatus
 
+from .history import screen
 from .capsules import add_capsules
 from .chronicle import add_chronicle
 from .controls import Actions, Field, Form
@@ -76,6 +77,7 @@ def add_city_commands(tree, *, guild_scope, service: CityService, treasury: Trea
     async def projects(interaction: discord.Interaction):
         await board(interaction, "water")
 
+    @screen
     async def board(interaction, district):
         async with respond(interaction):
             loc = interaction.locale
@@ -120,6 +122,7 @@ def add_city_commands(tree, *, guild_scope, service: CityService, treasury: Trea
                         draw=partial(waterfront, language_for_locale(loc), state, district, lighting(interaction),
                                      scene=scene))
 
+    @screen
     async def detail(click, key):
         async with respond(click):
             loc = click.locale
@@ -149,6 +152,7 @@ def add_city_commands(tree, *, guild_scope, service: CityService, treasury: Trea
             view.button("ui.paper", paper.callback)
             await reply(click, *rows, view=view)
 
+    @screen
     async def contractor(click, *, key):
         async with respond(click):
             view = Actions(click)
@@ -184,6 +188,7 @@ def add_city_commands(tree, *, guild_scope, service: CityService, treasury: Trea
     async def paper(interaction: discord.Interaction):
         await edition(interaction)
 
+    @screen
     async def edition(click, *, page=1):
         async with respond(click):
             loc = click.locale
@@ -204,6 +209,7 @@ def add_city_commands(tree, *, guild_scope, service: CityService, treasury: Trea
             await reply(click, hint, *(f"№ {a.id} · {_text(a.draft.headline)}" for a in items),
                         title = title, view=view, draw=partial(front_page, loc, items, page), image_hint=hint)
 
+    @screen
     async def read(click, number, *, page=1):
         async with respond(click):
             article = await service.read(click.guild_id, click.user.id, number)
@@ -227,6 +233,7 @@ def add_city_commands(tree, *, guild_scope, service: CityService, treasury: Trea
         await reply(click, byline, *_copy(article.draft, loc), title=f"{message(loc, 'paper.title')} · № {article.id}",
                     view = view)
 
+    @screen
     async def compose(click, *, project=None):
         async with respond(click):
             view = Actions(click)
@@ -258,7 +265,6 @@ def add_city_commands(tree, *, guild_scope, service: CityService, treasury: Trea
 
                 async def edit(choice):
                     await editor(choice, section, project, draft)
-                    view.stop()
 
                 view.button("paper.publish", publish, style=discord.ButtonStyle.success)
                 view.button("paper.edit", edit)

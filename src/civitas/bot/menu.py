@@ -11,8 +11,10 @@ from civitas.app.agenda import Agenda, AgendaService
 
 from .agenda import PAGE_SIZE, PANELS, QUEUES, ROUTES, describe, diagnostics, label
 from .city_art import atlas
-from .controls import Actions, confirm_action
+from .controls import Actions, confirm_action, show_prompt
+from .panel import defer_reply, private_source
 from .graphics import artwork, cards_enabled
+from .history import bind, remember
 from .guide import staff_scope
 from .lighting import lighting
 from .localization import language_for_locale, message
@@ -33,7 +35,7 @@ SECTIONS = {
                                  "city capsules")),
     "citizen": ("menu.hub", "🪪", ("profile", "citizen register", "help", "assets homes")),
     "wallet": ("guide.wallet", "💳", ("wallet balance", "wallet transfer", "wallet history")),
-    "jobs": ("guide.jobs", "💼", ("jobs list", "jobs careers", "work list", "work mine")),
+    "jobs": ("guide.jobs", "💼", ("jobs quick", "jobs careers", "jobs firms", "jobs list", "work list", "work mine")),
     "market": ("guide.market", "🏢", ("company info", "market list", "market order", "assets catalog", "assets mine", "assets resale")),
     "government": ("guide.government", "🏛️", ("government offices", "election results", "treasury report", "contracts list")),
     "case": ("menu.case", "⚖️", ("court case list", "court case civil", "court case decision")),
@@ -57,6 +59,7 @@ _SHORT = {
     "assets homes": "home.title",
     "profile": "ui.profile", "citizen register": "start.register_button", "help": "guide.title",
     "wallet balance": "ui.balance", "wallet history": "ui.history", "wallet transfer": "menu.transfer",
+    "jobs quick": "dice.title", "jobs firms": "dice.firms",
     "jobs careers": "ui.careers", "jobs list": "ui.jobs", "work list": "ui.work", "work mine": "ui.work_mine", "company info": "menu.company",
     "market list": "ui.offers", "market order": "ui.orders", "assets catalog": "ui.catalog", "assets mine": "ui.owned",
     "government offices": "menu.offices", "election results": "ui.results", "treasury report": "menu.report",
@@ -134,6 +137,8 @@ class MainMenu(Actions):
             if not isinstance(command, app_commands.Command):
                 continue
             name = command.qualified_name
+            if agenda.access_revoked and not name.startswith("admin "):
+                continue
             section = _section(name, interaction, self.staff)
             if self.service and section == "commission" and "commission" not in agenda.offices:
                 continue
@@ -180,7 +185,8 @@ class MainMenu(Actions):
             self._populate(interaction, data)
         self.section = section if section in self.sections else "home"
         self.focus = focus if self.section == "inbox" and focus in QUEUES and focus in self.sections else None
-        self.page = max(0, min(page, (len(self._queued(self.focus)) - 1) // PAGE_SIZE))
+        entries = self.agenda.diagnostics.pending if self.section == "diagnostics" else self._queued(self.focus)
+        self.page = max(0, min(page, (len(entries) - 1) // PAGE_SIZE))
 
     async def _navigate(self, click, *, section, page=0, focus=None):
         if not await self.interaction_check(click):
@@ -191,8 +197,15 @@ class MainMenu(Actions):
             await self.reload(click, section, page, focus)
             await self.update_message(click)
 
+    def panel(self, interaction):
+        embed = self.render()
+        remember(interaction, _reopen, self.section, self.page, self.focus)
+        row = 1 if sum(item.row == 1 for item in self.children) < 5 else 3
+        bind(interaction, self, row=row, home=self.section == "home")
+        return embed
+
     async def update_message(self, interaction):
-        payload = await self.presentation(interaction, self.render())
+        payload = await self.presentation(interaction, self.panel(interaction))
         file = payload.pop("file", None)
         await interaction.edit_original_response(view=self, attachments=[file] if file else [],
                                                  allowed_mentions=discord.AllowedMentions.none(), **payload)
@@ -227,7 +240,7 @@ class MainMenu(Actions):
                 return
             name, argument = ROUTES[item.kind]
             if name not in self.commands or not _section(name, click, self.staff):
-                await click.response.send_message(message(click.locale, "menu.expired"), ephemeral=True)
+                await show_prompt(click, message(click.locale, "menu.expired"))
                 return
             click.extras["agenda_page"] = page
             click.extras["agenda_focus"] = focus
@@ -255,12 +268,12 @@ class MainMenu(Actions):
         origin, page = self.section, self.page
         command = self.commands.get(name)
         if not command or not _section(name, interaction, self.staff):
-            await interaction.response.send_message(message(interaction.locale, "menu.expired"), ephemeral=True)
+            await show_prompt(interaction, message(interaction.locale, "menu.expired"))
             return
 
         async def run(click, **values):
             if not _section(name, click, self.staff) or not await self.interaction_check(click):
-                await click.response.send_message(message(click.locale, "menu.expired"), ephemeral=True)
+                await show_prompt(click, message(click.locale, "menu.expired"))
                 return
             if origin != "home" and self.service:
                 click.extras["menu_section"] = origin
@@ -283,11 +296,19 @@ class MainMenu(Actions):
     async def presentation(self, interaction, embed):
         enabled = cards_enabled(interaction)
         draw = None
-        if self.section == "home" and not self.unavailable:
+        if self.section == "home" and not self.unavailable and not self.agenda.access_revoked:
             scene = await scenery(interaction)
             embed.description = (embed.description or "") + "\n\n" + forecast(self.locale, scene)
             draw = partial(atlas, tuple(self.home_labels.items()), phase=lighting(interaction), scene=scene)
         districts = self.agenda.districts
+        if self.section == "home":
+            if districts.sponsors:
+                names = " · ".join(discord.utils.escape_mentions(discord.utils.escape_markdown(name, ignore_links=False))
+                                   for name in districts.sponsors)
+                embed.description += "\n" + message(self.locale, "district.ad") + " · " + names[:450]
+            if districts.hosts:
+                embed.description += "\n" + message(self.locale, "district.party") + " · " + " ".join(
+                    f"<@{host}>" for host in districts.hosts)
         if draw and (self.agenda.sites or districts.towers or districts.monuments):
             state = stages(self.agenda.sites) if self.agenda.sites else ()
             draw = partial(draw, state, language_for_locale(self.locale), districts)
@@ -360,16 +381,32 @@ class MainMenu(Actions):
             self.button("ui.home", partial(self._navigate, section="home"))
         if self.service:
             self.button("ui.refresh", partial(self._navigate, section=self.section, page=self.page, focus=self.focus))
+        if self.section == "home" and self.agenda.access_revoked:
+            embed.description = message(loc, "access.not_allowed")
+            return embed
         if self.section == "inbox":
             self._inbox(embed)
             if "wallet receipts" in self.commands:
                 self.button("desk.receipts", partial(self._launch, name="wallet receipts"), row=4)
             return embed
         if self.section == "diagnostics":
-            embed.description = diagnostics(loc, self.agenda.diagnostics)
-            for name, key in (("admin audit", "desk.audit"), ("admin maintenance", "desk.maintenance")):
+            report = self.agenda.diagnostics
+            embed.description = diagnostics(loc, report)
+            if report.pending:
+                start = self.page * PAGE_SIZE
+                pages = (len(report.pending) + PAGE_SIZE - 1) // PAGE_SIZE
+                embed.description += (
+                    f"\n\n**{message(loc, 'desk.waiting')} · {self.page + 1}/{pages}**\n"
+                    + describe(loc, report.pending[start:start + PAGE_SIZE])
+                )
+                for step, key in ((-1, "guide.previous"), (1, "guide.next")):
+                    if 0 <= self.page + step < pages:
+                        self.button(key, partial(self._navigate, section="diagnostics", page=self.page + step), row=3)
+            for name, key in (("admin cases", "desk.cases"), ("admin audit", "desk.audit"),
+                              ("admin maintenance", "desk.maintenance"), ("jobs careers", "ui.careers"),
+                              ("admin exchange", "dice.admin")):
                 if name in self.commands:
-                    self.button(key, partial(self._launch, name=name, shortcut=True))
+                    self.button(key, partial(self._launch, name=name, shortcut=True), row=2)
             return embed
         if self.agenda.registered:
             count = len(self.notices)
@@ -431,17 +468,23 @@ class MainMenu(Actions):
         return embed
 
 
+async def _reopen(click, section, page, focus):
+    client = click.client
+    await show_menu(click, client.tree, client.guild_scope, client.guide_staff, client.agenda_service,
+                    section=section, page=page, focus=focus)
+
+
 async def show_menu(interaction, tree, scope, staff, service=None, *, section="home", page=0, focus=None):
     if interaction.guild_id != scope.id:
         await interaction.response.send_message(message(interaction.locale, "access.wrong_guild"), ephemeral=True)
         return
     view = MainMenu(interaction, tree, scope, staff, service)
-    if service:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+    if service or private_source(interaction):
+        await defer_reply(interaction)
         await view.reload(interaction, section, page, focus)
         await view.update_message(interaction)
         return
-    payload = await view.presentation(interaction, view.render())
+    payload = await view.presentation(interaction, view.panel(interaction))
     await interaction.response.send_message(
         view=view, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(), **payload,
     )

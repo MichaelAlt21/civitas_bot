@@ -7,7 +7,9 @@ import discord
 from discord import app_commands
 
 from civitas.app.districts import DistrictError, Facade
+from civitas.app.rewards import IMPORTS
 
+from .history import screen
 from .controls import Actions, Field, Form
 from .district_art import gallery
 from .lighting import lighting
@@ -35,6 +37,7 @@ def add_district_commands(group, service, respond, projects, companies):
     async def towers(interaction: discord.Interaction, company_id: app_commands.Range[int, 1] | None = None):
         await business(interaction, company_id)
 
+    @screen
     async def business(click, number=None, *, page=1):
         async with respond(click):
             loc = click.locale
@@ -46,6 +49,11 @@ def add_district_commands(group, service, respond, projects, companies):
                     raise DistrictError("missing")
                 lines = [f"**{_safe(tower.name)}** · {message(loc, 'district.level'+str(tower.level))}",
                          _safe(tower.activity), message(loc, "district."+tower.facade.value)]
+                for code in tower.decor:
+                    if code == "badge":
+                        lines.append("⭐ " + message(loc, "district.badge"))
+                    elif code in IMPORTS:
+                        lines.append("✦ " + getattr(IMPORTS[code], "ru" if loc == discord.Locale.russian else "en"))
                 if tower.remaining is not None:
                     lines.append(message(loc, "district.left", n=str(tower.remaining)) if tower.remaining
                                  else message(loc, "district.max"))
@@ -100,6 +108,7 @@ def add_district_commands(group, service, respond, projects, companies):
         else:
             await lane(interaction)
 
+    @screen
     async def lane(click, *, page=1, pending=False):
         async with respond(click):
             loc = click.locale
@@ -149,6 +158,7 @@ def add_district_commands(group, service, respond, projects, companies):
             view.add_item(picker)
             await reply(click, message(loc, "district.rules"), view=view)
 
+    @screen
     async def plaque(click, number, *, page=1):
         async with respond(click):
             await display(click, number, page)

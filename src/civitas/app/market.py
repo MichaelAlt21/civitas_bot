@@ -69,6 +69,7 @@ class MarketRepository(WalletRepository, Protocol):
 
     async def ensure_escrow_account(self, guild_id: int, order_id: int) -> Account: ...
 
+    async def salary_reserve(self, company_id: int) -> int: ...
     async def get_company(self, guild_id: int, company_id: int) -> Company | None: ...
 
     async def get_company_by_key(self, guild_id: int, key: str) -> Company | None: ...
@@ -268,6 +269,13 @@ class MarketService:
         async with self._unit_of_work() as repository:
             citizen = await self._citizen(repository, user_id)
             return await self._company(repository, citizen.guild_id, company_id)
+
+    async def salary_reserve(self, guild_id: int | None, user_id: int, company_id: int) -> int:
+        await self._authorize(guild_id, user_id)
+        async with self._unit_of_work() as repository:
+            owner = await self._citizen(repository, user_id)
+            company = await self._owned_company(repository, owner, company_id)
+            return await repository.salary_reserve(company.id)
 
     async def company_balance(self, guild_id: int | None, user_id: int, company_id: int) -> int:
         await self._authorize(guild_id, user_id)

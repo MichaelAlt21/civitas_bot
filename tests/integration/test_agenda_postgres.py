@@ -25,7 +25,7 @@ async def test_npc_queue_excludes_self_review_and_resolved_claims(pg_engine):
     await admission.initialize((*npc.WORKERS, *npc.REVIEWERS))
     agenda = AgendaService(
         PostgresAgendaUnitOfWork(pg_engine), guild_id=guild, commissioners=frozenset(),
-        reviewers=frozenset(npc.REVIEWERS), arbiters=frozenset(), operators=frozenset(),
+        reviewers=frozenset(npc.REVIEWERS), arbiters=frozenset(), operators=frozenset({909}),
         government_enabled=False, clock=lambda: npc.NOW,
     )
     reviewer, worker = npc.REVIEWERS
@@ -37,7 +37,11 @@ async def test_npc_queue_excludes_self_review_and_resolved_claims(pg_engine):
     assert not (await agenda.load(guild, worker)).items
     assert not (await agenda.load(guild, npc.WORKERS[0])).items
     assert (await agenda.load(guild, reviewer)).items == (Notice("npc_review", task.id, task.expires_at),)
+    report = (await agenda.load(guild, 909)).diagnostics
+    assert report.pending == (Notice("pending_npc", task.id, npc.NOW),)
+    assert "Private evidence" not in str(report)
     await npc._approve(jobs, task.id)
+    assert not (await agenda.load(guild, 909)).diagnostics.pending
     assert not (await agenda.load(guild, reviewer)).items
 
 
@@ -83,6 +87,13 @@ async def test_recusal_appointment_moves_from_president_to_independent_senators(
         guild, court.PRESIDENT, state_case.id, court.OBSERVER, idempotency_key="state-candidate", role="PROSECUTOR",
     )
     assert Notice("sign_prosecutor", state_proposal) in (await agenda.load(guild, court.DEPUTY_2)).items
+    await court.operator_docket(pg_engine, clock).close_case(
+        guild, 909, state_case.id, reason="Duplicate", expected_hearing_at=None,
+    )
+    assert Notice("sign_prosecutor", state_proposal) not in (await agenda.load(guild, court.DEPUTY_2)).items
+    assert Notice("case", state_case.id) not in (await agenda.load(guild, court.CERTIFIER)).items
+    with pytest.raises(court.CourtCaseError, match="closed"):
+        await cases.approve_case_substitute(guild, court.DEPUTY_2, state_proposal, role="PROSECUTOR")
 
 
 async def test_appeal_actions_follow_snapshot_and_independent_signatures(pg_engine, appeal_docket):
@@ -151,6 +162,7 @@ async def test_agenda_tracks_cases_signatures_term_expiry_and_admission(pg_engin
         assert data.diagnostics is None and "Private evidence" not in str(data)
     operator = await service.load(guild, court.OBSERVER)
     assert not operator.items and operator.diagnostics.commissioners == 2
+    assert operator.diagnostics.open_cases == 1 and operator.diagnostics.judge_appointed
     assert not (await service.load(guild, court.RECORDER)).items
     clock.now = hearing + timedelta(minutes=5)
     decision = await cases.decide_merits(
@@ -166,7 +178,7 @@ async def test_agenda_tracks_cases_signatures_term_expiry_and_admission(pg_engin
     admission = AdmissionService(PostgresAdmissionUnitOfWork(pg_engine), guild_id=guild)
     await admission.set_allowed(guild, court.OBSERVER, administrator=True, target_user_id=court.PRESIDENT,
                                 allowed=False, reason="No longer admitted")
-    assert await service.load(guild, court.PRESIDENT) == Agenda()
+    assert await service.load(guild, court.PRESIDENT) == Agenda(access_revoked=True)
     clock.now += timedelta(days=30)
     assert (await service.load(guild, court.NOMINEE)) == Agenda(registered=True)
 

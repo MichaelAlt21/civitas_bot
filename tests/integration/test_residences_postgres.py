@@ -141,3 +141,48 @@ async def test_existing_personal_housing_and_live_admission(pg_engine):
     owner = await homes.visit(GUILD, BUYER, home, guests=True)
     await homes.remove(GUILD, BUYER, home, owner.revision, OTHER)
     assert not (await homes.visit(GUILD, BUYER, home, guests=True)).guests
+
+
+async def test_earned_trophy_can_move_from_room_to_another_owner(pg_engine):
+    from civitas.app.exchange import ExchangeService
+    from civitas.infrastructure.db.exchange import ExchangeUnitOfWork
+
+    _, _, assets, _ = await _setup(pg_engine, resale_tax_bp=200)
+    home = await purchase(assets, AssetKind.HOUSING, "Garden")
+    service = ExchangeService(ExchangeUnitOfWork(pg_engine), guild_id=GUILD, operators={STAFF},
+                              clock=lambda: NOW, die=lambda: 20, draw=lambda: 0)
+    await service.operator(GUILD, STAFF, "manual", code="cat", tier=2)
+    board = await service.board(GUILD, BUYER)
+    task = next(t for t in board.orders if t.batch.startswith("manual:"))
+    result = await service.play(GUILD, BUYER, task.id, task.round_no, "win", board.bonuses[task.id])
+    assert result.item == "cat"
+    homes = assets.homes
+    rev = (await homes.visit(GUILD, BUYER, home)).revision
+    await homes.furnish(GUILD, BUYER, home, rev, 1, result.asset_id)
+    assert (await homes.visit(GUILD, BUYER, home)).display[0].id == result.asset_id
+    await sell(assets, result.asset_id, OTHER, "resell")
+    assert not (await homes.visit(GUILD, BUYER, home)).display
+    assert (await homes.collection(GUILD, OTHER))[0].id == result.asset_id
+    assert not await homes.collection(GUILD, BUYER)
+
+
+async def test_market_compares_same_property_between_weeks(pg_engine):
+    from datetime import timedelta
+    from civitas.app.assets import AssetService
+    from civitas.app.exchange import ExchangeService
+    from civitas.infrastructure.db.exchange import ExchangeUnitOfWork
+
+    uow, citizens, assets, funding = await _setup(pg_engine, resale_tax_bp=200)
+    item = await purchase(assets, AssetKind.EQUIPMENT, "Clock")
+    await sell(assets, item, OTHER, "first")
+    second = NOW + timedelta(days=8)
+    latest = AssetService(uow, guild_id=GUILD, authorize=citizens.authorize, staff_user_ids={STAFF},
+                          funding=funding, clock=lambda: second, resale_tax_bp=200)
+    service = ExchangeService(ExchangeUnitOfWork(pg_engine), guild_id=GUILD, operators={STAFF},
+                              clock=lambda: second)
+    assert (await service.monitor(GUILD, STAFF)).price_change is None
+    offer = await latest.create_resale_offer(GUILD, OTHER, asset_id=item, buyer_user_id=BUYER,
+                                             price=60, idempotency_key="second")
+    await latest.buy_resale(GUILD, BUYER, offer.id)
+    prices = await service.monitor(GUILD, STAFF)
+    assert prices.pairs == 1 and prices.price_change == 20

@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, replace
 
+from civitas.app.rewards import IMPORTS, PRIZES
 from civitas.domain.assets import AssetKind
 
 from .localization import language_for_locale
@@ -95,20 +96,29 @@ PROPERTIES = (
 )
 
 
+_ART = {"signal": "beacon", "balloon": "airship", "sofa": "chair", "trolley": "cup"}
+# External pieces are recognized in homes and resale, never in the operator's state catalogue.
+_DISPLAY = PROPERTIES + tuple(
+    Listing(AssetKind(item.kind), item.ru, item.en, ru, en, _ART.get(code, code))
+    for catalog, ru, en in ((PRIZES, "Трофей d20", "d20 trophy"), (IMPORTS, "Внешний рынок", "Import"))
+    for code, item in catalog.items() if item.kind
+)
+
+
 def piece_art(piece, fallback="books"):
-    for item in PROPERTIES:
+    for item in _DISPLAY:
         if item.name == piece.name and item.purpose == piece.purpose:
             return item.art or fallback
     return fallback
 
 
 def listing_name(name, locale):
-    return next((item.copy(locale)[0] for item in PROPERTIES if item.name == name), name)
+    return next((item.copy(locale)[0] for item in _DISPLAY if item.name == name), name)
 
 
 def localized(asset, locale):
     # Persist bilingual text so older records remain readable if the library changes.
-    for item in PROPERTIES:
+    for item in _DISPLAY:
         if (asset.kind, asset.name, asset.purpose) == (item.kind, item.name, item.purpose):
             name, purpose = item.copy(locale)
             return replace(asset, name=name, purpose=purpose)

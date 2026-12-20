@@ -188,8 +188,14 @@ _AUDIT = text("""
           FROM citizen_actions AS action
           JOIN citizens AS citizen ON citizen.guild_id = action.guild_id AND citizen.id = action.actor_id
         UNION ALL
+        SELECT occurred_at, 'exchange.' || action, actor, 'exchange', subject, 'success', NULL::text, id
+          FROM exchange_events WHERE action <> 'attempt' AND guild_id = (SELECT id FROM guild_scope)
+        UNION ALL
+        SELECT closed_at, 'court.close', operator_discord_user_id, 'court_case', case_id, 'success', NULL::text, case_id
+          FROM court_case_closures WHERE guild_id = (SELECT id FROM guild_scope)
+        UNION ALL
         SELECT occurred_at, action, actor_discord_user_id, 'citizen', citizen_id, 'success',
-               CASE WHEN reason IN ('discord_allowlist', 'discord_membership') THEN reason END, id
+               CASE WHEN reason IN ('discord_allowlist', 'discord_registration', 'discord_membership') THEN reason END, id
           FROM audit_events WHERE guild_id = (SELECT id FROM guild_scope) AND action = ANY(:citizen_actions)
         UNION ALL
         SELECT occurred_at,

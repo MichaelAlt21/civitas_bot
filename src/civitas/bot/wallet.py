@@ -9,8 +9,10 @@ from civitas.app.citizens import CitizenshipAccessError
 from civitas.app.wallet import WalletError, WalletService
 from civitas.domain.ledger import LedgerError
 
+from .history import screen
 from .confirmation import OperationConfirmation, OperationResult
-from .controls import Actions
+from .controls import Actions, show_prompt
+from .panel import defer_reply
 from .finance_art import wallet_card
 from .graphics import cards_enabled
 from .responses import send_private_lines
@@ -40,13 +42,14 @@ def add_wallet_commands(
     tree.add_command(wallet, guild=guild_scope)
 
     @wallet.command(name="balance", description=command_description("wallet.balance"))
+    @screen
     async def balance(interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await defer_reply(interaction)
         locale = interaction.locale
         try:
             amount = await wallet_service.balance(interaction.guild_id, interaction.user.id)
         except _WALLET_ERRORS as error:
-            await interaction.followup.send(_error_reply(locale, error), ephemeral=True)
+            await show_prompt(interaction, _error_reply(locale, error), deferred=True)
             return
 
         async def new_transfer(click):
@@ -65,8 +68,9 @@ def add_wallet_commands(
         )
 
     @wallet.command(name="history", description=command_description("wallet.history"))
+    @screen
     async def history(interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await defer_reply(interaction)
         locale = interaction.locale
         try:
             entries = await wallet_service.history(interaction.guild_id, interaction.user.id)
@@ -93,7 +97,7 @@ def add_wallet_commands(
                 view.button("ui.balance", balance.callback)
                 await send_private_lines(interaction, reply, view=view, color=0x53BBA2)
                 return
-        await interaction.followup.send(reply, ephemeral=True)
+        await show_prompt(interaction, reply, deferred=True)
 
     @wallet.command(name="transfer", description=command_description("wallet.transfer"))
     @app_commands.describe(
@@ -103,13 +107,13 @@ def add_wallet_commands(
     async def transfer(
         interaction: discord.Interaction, recipient: discord.Member, amount: app_commands.Range[int, 1]
     ) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await defer_reply(interaction)
         try:
             await wallet_service.prepare_transfer(
                 interaction.guild_id, interaction.user.id, recipient.id, amount
             )
         except _WALLET_ERRORS as error:
-            await interaction.followup.send(_error_reply(interaction.locale, error), ephemeral=True)
+            await show_prompt(interaction, _error_reply(interaction.locale, error), deferred=True)
             return
 
         amount_label = f"{amount} {currency_symbol}"

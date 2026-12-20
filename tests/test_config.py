@@ -50,7 +50,7 @@ def test_city_offset_and_future_terms(env):
                 load_settings({**env, key: value})
 
 
-def test_omitted_allowlist_admits_nobody(env: dict[str, str]) -> None:
+def test_legacy_admission_seed_is_optional(env: dict[str, str]) -> None:
     del env["CIVITAS_ALLOWED_USER_IDS"]
 
     assert not load_settings(env).allowed_user_ids
@@ -333,3 +333,16 @@ def test_invalid_setting_names_variable(env: dict[str, str], name: str, value: s
 
     with pytest.raises(ConfigurationError, match=name):
         load_settings(env)
+
+
+def test_market_profile(env):
+    rules = load_settings(env).dice_rules
+    assert rules.rewards == (1, 2, 3, 5)
+    assert rules.group_targets == (7, 11, 10, 9)
+    env.update(CIVITAS_D20_DROPS="25,50", CIVITAS_D20_BOOST_HOURS="6", CIVITAS_D20_REWARDS="2,4,8,12")
+    rules = load_settings(env).dice_rules
+    assert rules.rewards == (2, 4, 8, 12) and rules.drop_percent == (25, 50) and rules.boost_hours == 6
+    for field, value in [("DROPS", "10,110"), ("GROUP_TARGETS", "7,11"), ("REWARDS", "1,1,3,5"),
+                         ("BOOST_HOURS", "0")]:
+        with pytest.raises(ConfigurationError):
+            load_settings({**env, f"CIVITAS_D20_{field}": value})

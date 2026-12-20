@@ -46,6 +46,8 @@ class TreasuryReport:
     asset_resale_tax: int = 0
     court_fines: int = 0
     daily_balances: tuple[int, ...] = ()
+    exchange_issued: int = 0
+    exchange_removed: int = 0
 
     @property
     def available_cash(self) -> int:
@@ -68,6 +70,8 @@ class TreasuryReport:
             del payload["asset_resale_tax"]
         if self.court_fines == 0:
             del payload["court_fines"]
+        if not self.exchange_issued and not self.exchange_removed:
+            del payload["exchange_issued"], payload["exchange_removed"]
         if not self.daily_balances:
             del payload["daily_balances"]
         payload["version"] = 1

@@ -11,6 +11,7 @@ from sqlalchemy.exc import ArgumentError
 from civitas.app.citizens import is_discord_id
 from civitas.app.city import DEFAULT_CAPSULE_TERMS
 from civitas.app.districts import DistrictRules
+from civitas.app.dice import DiceRules
 
 
 class ConfigurationError(ValueError):
@@ -87,6 +88,7 @@ class Settings:
     government: GovernmentSettings | None = None
     technical_operator_ids: frozenset[int] = frozenset()
     asset_resale_tax_bp: int | None = None
+    dice_rules: DiceRules = DiceRules()
     district_rules: DistrictRules = DistrictRules()
     city_utc_offset: int = 3
     capsule_terms: tuple[int, ...] = DEFAULT_CAPSULE_TERMS
@@ -164,7 +166,27 @@ def load_settings(env: Mapping[str, str]) -> Settings:
             raise ValueError
     except ValueError:
         raise ConfigurationError("CIVITAS_CAPSULE_TERMS требует возрастающие числа от 1 до 9.") from None
+    try:
+        defaults = DiceRules()
+
+        def numbers(key, default):
+            value = env.get("CIVITAS_D20_" + key, "").strip()
+            return tuple(int(part) for part in value.split(",")) if value else default
+
+        dice_rules = DiceRules(
+            rewards=numbers("REWARDS", defaults.rewards),
+            group_targets=numbers("GROUP_TARGETS", defaults.group_targets),
+            drop_percent=numbers("DROPS", defaults.drop_percent),
+            boost_hours=int(env.get("CIVITAS_D20_BOOST_HOURS", "").strip() or 3),
+            rotation_minutes=int(env.get("CIVITAS_D20_MINUTES", "").strip() or 60),
+            team_cap=int(env.get("CIVITAS_D20_TEAM_CAP", "").strip() or 4),
+            age_cap=int(env.get("CIVITAS_D20_AGE_CAP", "").strip() or 2),
+            practice_cap=int(env.get("CIVITAS_D20_PRACTICE_CAP", "").strip() or 2),
+        )
+    except ValueError:
+        raise ConfigurationError("CIVITAS_D20_MINUTES 1–1440, CIVITAS_D20_*_CAP 0–10, REWARDS (4), GROUP_TARGETS (4), DROPS (2), BOOST_HOURS 1–168.") from None
     return Settings(
+        dice_rules=dice_rules,
         city_utc_offset=offset, capsule_terms=terms,
         district_rules=district_rules,
         database_url=database_url,

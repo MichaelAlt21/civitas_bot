@@ -15,14 +15,16 @@ from civitas.app.prosecutor import (
     ProsecutorService,
 )
 
+from .history import screen
 from .controls import Actions, Field
+from .panel import defer_reply
 from .localization import command_description, message
 from .responses import send_private_lines
 
 
 @asynccontextmanager
 async def _prosecutor_response(interaction: discord.Interaction) -> AsyncIterator[None]:
-    await interaction.response.defer(ephemeral=True, thinking=True)
+    await defer_reply(interaction)
     locale = interaction.locale
     try:
         yield
@@ -103,6 +105,7 @@ def add_prosecutor_commands(
             await send_private_lines(interaction, *_motion_details(interaction.locale, motion))
 
     @prosecutor.command(name="current", description=command_description("prosecutor.current"))
+    @screen
     async def current(interaction: discord.Interaction) -> None:
         async with _prosecutor_response(interaction):
             _require_guild(interaction, guild_scope)
@@ -116,6 +119,7 @@ def add_prosecutor_commands(
 
     @prosecutor.command(name="motion", description=command_description("prosecutor.motion"))
     @app_commands.describe(motion_id=command_description("prosecutor.motion_id"))
+    @screen
     async def motion_details(interaction: discord.Interaction, motion_id: app_commands.Range[int, 1]) -> None:
         async with _prosecutor_response(interaction):
             _require_guild(interaction, guild_scope)

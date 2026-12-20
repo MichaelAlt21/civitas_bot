@@ -13,11 +13,13 @@ from civitas.app.treasury import CONTRACT_PAGE_SIZE, TreasuryError, TreasuryServ
 from civitas.domain.ledger import LedgerError, LedgerErrorReason
 from civitas.domain.treasury import ContractBudget, ContractStatus, StateContract
 
+from .history import screen
 from .confirmation import OperationConfirmation, OperationResult
 from .controls import Actions, Field
+from .panel import defer_reply, via_menu
 from .menu_forms import form_button
 from .localization import command_description, message
-from .responses import send_private_lines, via_menu
+from .responses import send_private_lines
 
 _TREASURY_ERRORS = (CitizenshipAccessError, TreasuryError, LedgerError)
 
@@ -34,7 +36,7 @@ def _error_reply(locale: discord.Locale, error: CitizenshipAccessError | Treasur
 
 @asynccontextmanager
 async def _treasury_response(interaction: discord.Interaction) -> AsyncIterator[None]:
-    await interaction.response.defer(ephemeral=True, thinking=True)
+    await defer_reply(interaction)
     try:
         yield
     except _TREASURY_ERRORS as error:
@@ -117,6 +119,7 @@ def add_treasury_commands(
     tree.add_command(contracts, guild=guild_scope)
 
     @treasury.command(name="budget", description=command_description("treasury.budget"))
+    @screen
     async def budget(interaction: discord.Interaction) -> None:
         locale = interaction.locale
         async with _treasury_response(interaction):
@@ -181,6 +184,7 @@ def add_treasury_commands(
 
     @contracts.command(name="list", description=command_description("contracts.list"))
     @app_commands.describe(contract_id=command_description("contracts.id"), page=command_description("contracts.page"))
+    @screen
     async def list_contracts(
         interaction: discord.Interaction, contract_id: app_commands.Range[int, 1] | None = None,
         page: app_commands.Range[int, 1] | None = None,

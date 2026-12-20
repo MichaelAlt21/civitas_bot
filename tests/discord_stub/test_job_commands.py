@@ -7,6 +7,8 @@ import discord
 import pytest
 from discord import app_commands
 
+from panel_steps import remaining_pages
+
 from civitas.app.jobs import JOBS_PAGE_SIZE, JobError, JobErrorReason, JobService
 from civitas.app.wallet import WalletService
 from civitas.bot.jobs import add_job_commands
@@ -73,7 +75,7 @@ async def test_jobs_metadata_is_guild_only_and_localized(job_commands):
     assert tree.get_command("jobs") is None
     assert tree.get_command("jobs", guild=discord.Object(id=GUILD_ID + 1)) is None
     payload = await jobs.get_translated_payload(tree, CommandTranslator())
-    assert payload["description_localizations"] == {"ru": "Работа у NPC"}
+    assert payload["description_localizations"] == {"ru": "Работа и вакансии"}
     commands = {command["name"]: command for command in payload["options"]}
     assert set(commands) == {"staff", "list", "claim", "submit"}
     staff = {command["name"]: command for command in commands["staff"]["options"]}
@@ -168,7 +170,7 @@ async def test_staff_reviews_queue_and_full_proof_privately(job_commands):
     queue_reply = private_replies(queue)[0]
     assert "Задания на проверке: 42" in queue_reply
     assert evidence not in queue_reply
-    replies = private_replies(review)
+    replies = private_replies(review) + await remaining_pages(review)
     assert any(evidence in reply for reply in replies)
     assert all(len(reply.encode("utf-16-le")) // 2 <= 2000 for reply in replies)
 

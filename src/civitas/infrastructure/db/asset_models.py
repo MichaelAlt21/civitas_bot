@@ -30,7 +30,7 @@ class AssetRow(Base):
             "kind IN ('housing', 'office', 'tools', 'transport', 'equipment')",
             name="ck_assets_kind",
         ),
-        CheckConstraint("price > 0", name="ck_assets_price"),
+        CheckConstraint("price > 0 OR (price = 0 AND issue_key LIKE 'external:%')", name="ck_assets_price"),
         CheckConstraint(
             "(status = 'FOR_SALE' AND owner_citizen_id IS NULL AND owner_company_id IS NULL) OR "
             "(status = 'SOLD' AND (owner_citizen_id IS NULL) <> (owner_company_id IS NULL))",

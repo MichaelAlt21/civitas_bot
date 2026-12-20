@@ -8,7 +8,7 @@ import discord
 from civitas.app.court_cases import ACT_DECISION_REASON_MAX_LENGTH
 from civitas.domain.court_sanctions import ARTICLE_MAX_LENGTH, CUSTODY_RANGE, FINE_RANGE, SanctionTerm
 
-from .controls import Actions, Field, Form, confirm_action, private_panel
+from .controls import Actions, Field, Form, confirm_action, private_panel, show_prompt
 from .localization import message
 
 
@@ -32,8 +32,8 @@ async def hearing_picker(click, *, case_id, schedule):
     panel = Actions(click)
     panel.select("ui.hearing", ((key, at.strftime("%d.%m · %H:%M")) for key, at in slots.items()), select)
     panel.form("judge.other", schedule, case_id, Field("ui.date", 50, placeholder=now.isoformat(timespec="minutes")))
-    await click.response.send_message(message(click.locale, "judge.times", id=case_id, zone=f"UTC{offset:+}"),
-                                      view=panel, ephemeral=True)
+    await show_prompt(click, message(click.locale, "judge.times", id=case_id, zone=f"UTC{offset:+}"),
+                                      view=panel)
 
 
 async def sentence_editor(click, case_id, reason, article, *, commit, fine=None, custody=None):
@@ -48,7 +48,7 @@ async def sentence_editor(click, case_id, reason, article, *, commit, fine=None,
         term = SanctionTerm(amount, minimum, maximum)
         error = not term.fits(FINE_RANGE if kind == "fine" else CUSTODY_RANGE)
         if error:
-            await request.response.send_message(message(request.locale, "judge.range"), ephemeral=True)
+            await show_prompt(request, message(request.locale, "judge.range"))
             return
         await sentence_editor(request, case_id, reason, article, commit=commit, **(values | {kind: term}))
 

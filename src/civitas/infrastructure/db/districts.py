@@ -10,6 +10,13 @@ from .government import PostgresGovernmentRepository
 async def tower_rows(session, guild, *, before=None):
     return (await session.execute(text("""
         SELECT o.id, o.name, o.activity, o.owner_citizen_id,
+               ARRAY(SELECT DISTINCT CASE WHEN e.roll_id IS NOT NULL THEN 'badge' ELSE e.item END
+                     FROM external_receipts e JOIN organizations org ON e.company_id=org.id
+                     WHERE e.company_id=o.id AND e.citizen_id=org.owner_citizen_id
+                       AND e.created_at < coalesce(CAST(:before AS timestamptz), now())
+                       AND (e.roll_id IS NOT NULL OR e.expires_at IS NULL
+                            OR e.expires_at>coalesce(CAST(:before AS timestamptz), now()))
+                     ORDER BY 1) AS decor,
                coalesce(last.id,0) AS revision,
                coalesce(last.facade, CASE mod(o.id-1,3) WHEN 0 THEN 'jade'
                    WHEN 1 THEN 'amber' ELSE 'sapphire' END) AS facade,
@@ -42,7 +49,13 @@ async def district_overview(session, actor, senator, rules):
         else:
             pending.append(("monument_consent" if consent else "monument_review", number))
     skyline = tuple((Facade(row.facade), rules.level(row.clients)) for row in towers)
-    return DistrictView(skyline, public), pending
+    hosts = await session.scalars(text("""
+        SELECT c.discord_user_id FROM external_receipts e JOIN citizens c ON e.citizen_id=c.id
+        WHERE e.guild_id=:g AND e.item='party' AND e.created_at<=now() AND e.expires_at>now()
+        ORDER BY e.id
+    """), dict(g=actor.guild_id))
+    return DistrictView(skyline, public, tuple(tuple(r.decor) for r in towers) if any(r.decor for r in towers) else (),
+                        tuple(r.name for r in towers if "ad" in r.decor), tuple(map(int, hosts))), pending
 
 
 _MONUMENT = """

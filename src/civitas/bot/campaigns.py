@@ -6,7 +6,8 @@ import discord
 
 from civitas.domain.government import OfficeKind
 
-from .controls import Actions, Field, Form, confirm_action
+from .history import screen
+from .controls import Actions, Field, Form, confirm_action, show_prompt
 from .localization import message
 from .responses import send_private_lines
 
@@ -24,13 +25,15 @@ def platforms(entries):
 
 
 def campaign_views(service, respond, ballots, details, protocol_actions):
+    @screen
     async def choose(click):
         view = Actions(click)
         for office in OfficeKind:
             view.button(f"government.office.{office.value.lower()}", partial(board, office=office))
         view.button("poll.ballots", ballots)
-        await click.response.send_message(message(click.locale, "campaign.intro"), ephemeral=True, view=view)
+        await show_prompt(click, message(click.locale, "campaign.intro"), view=view)
 
+    @screen
     async def board(click, *, office, page=0):
         async with respond(click):
             snapshot = await service.campaigns(click.guild_id, click.user.id, office)
@@ -127,7 +130,7 @@ async def guided_tally(click, *, record, submit, people=None):
     async def begin(request, source, participants, reason):
         async def step(current, counts):
             if participants > len(record.eligible_citizen_ids):
-                await current.response.send_message(message(current.locale, "campaign.invalid"), ephemeral=True)
+                await show_prompt(current, message(current.locale, "campaign.invalid"))
                 return
             offset = len(counts)
             batch = candidates[offset:offset+5]
@@ -148,8 +151,8 @@ async def guided_tally(click, *, record, submit, people=None):
             async def enter(next_click):
                 async def collect(submission, *votes):
                     if sum(counts) + sum(votes) > participants:
-                        await submission.response.send_message(message(submission.locale, "campaign.invalid"),
-                                                               ephemeral=True, view=view)
+                        await show_prompt(submission, message(submission.locale, "campaign.invalid"),
+                                          view=view)
                         return
                     await step(submission, counts + votes)
 
@@ -166,9 +169,9 @@ async def guided_tally(click, *, record, submit, people=None):
 
             view = Actions(current)
             view.button("campaign.votes", enter, style=discord.ButtonStyle.primary)
-            await current.response.send_message(
+            await show_prompt(current,
                 title + "\n" + "\n".join(f"{i} · <@{uid}>" for i, uid in enumerate(batch, offset + 1)),
-                ephemeral=True, view=view, allowed_mentions=discord.AllowedMentions.none(),
+                view=view, allowed_mentions=discord.AllowedMentions.none(),
             )
 
         await step(request, ())

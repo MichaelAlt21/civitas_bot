@@ -84,7 +84,7 @@ async def _snapshot(engine) -> dict[str, list[tuple]]:
     queries = {
         "revision": "SELECT version_num FROM alembic_version ORDER BY version_num",
         "admission_rosters": "SELECT discord_guild_id FROM admission_rosters ORDER BY 1",
-        "admitted_users": "SELECT discord_guild_id, discord_user_id FROM admitted_users ORDER BY 1, 2",
+        "admitted_users": "SELECT discord_guild_id, discord_user_id, allowed FROM admitted_users ORDER BY 1, 2",
         "admission_audit": "SELECT id, discord_guild_id, actor_discord_user_id, target_discord_user_id, allowed, reason, occurred_at FROM admission_audit_events ORDER BY id",
         "citizens": "SELECT id, discord_user_id, status FROM citizens ORDER BY id",
         "audit": "SELECT id, citizen_id, action FROM audit_events ORDER BY id",
@@ -348,7 +348,7 @@ async def test_postgres_dump_restore_preserves_citizens_ledger_and_settled_trans
         assert await _snapshot(restored) == expected
         restored_admission = AdmissionService(PostgresAdmissionUnitOfWork(restored), guild_id=101)
         await restored_admission.initialize((201, 202, 203, 204))
-        assert await restored_admission.list_allowed(101, 901, administrator=True) == (201, 202, 203)
+        assert await restored_admission.list_revoked(101, 901, administrator=True) == (204,)
         restored_politics = government(restored)
         restored_impeachment = await restored_politics.get_public_impeachment(101, 201, ballot.id)
         assert restored_impeachment.confirmed_at == impeachment.confirmed_at

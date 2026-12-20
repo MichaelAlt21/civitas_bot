@@ -7,6 +7,8 @@ import discord
 import pytest
 from discord import app_commands
 
+from panel_steps import remaining_pages
+
 from civitas.app.court import CourtService
 from civitas.app.court_cases import (
     ACT_DECISION_REASON_MAX_LENGTH,
@@ -274,6 +276,19 @@ async def test_show_returns_only_summary_unless_the_service_allows_statement(com
 
 
 @pytest.mark.asyncio
+async def test_closed_case_preserves_public_reason_without_actions_or_statement(commands):
+    service, _, _, cases = commands
+    closed = replace(summary(), closed_at=NOW, closure_reason="Duplicate **claim** @everyone")
+    service.case_access.return_value = closed, False, False
+    request = interaction()
+    await cases.get_command("show").callback(request, CASE_ID)
+    content = private_pages(request)[0]
+    assert "Закрыто оператором без решения" in content and "Duplicate" in content
+    assert "@everyone" not in content and "Private facts" not in content and "Заседание" not in content
+    service.recusal_options.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_private_statement_handles_discord_page_limits(commands):
     service, _, _, cases = commands
     service.case_access.return_value = (replace(record(), statement="*😎" * (CASE_STATEMENT_MAX_LENGTH // 2)), True, False)
@@ -281,7 +296,7 @@ async def test_private_statement_handles_discord_page_limits(commands):
 
     await cases.get_command("show").callback(request, CASE_ID)
 
-    pages = private_pages(request)
+    pages = private_pages(request) + await remaining_pages(request)
     assert len(pages) > 1
     assert sum(page.count("😎") for page in pages) == CASE_STATEMENT_MAX_LENGTH // 2
 

@@ -218,7 +218,9 @@ class CareerService:
             offer = catalog.find(position.id)
             if revision != catalog.revision or position.terms != offer.terms or position.price != offer.price:
                 raise CareerError("stale")
-            if catalog.current:
+            if await repo.official(guild, citizen.id, self._clock()):
+                raise CareerError("official")
+            if catalog.current or await repo.staff_job(citizen.id):
                 raise CareerError("employed")
             if not offer.free:
                 raise CareerError("full")
@@ -240,6 +242,7 @@ class CareerService:
     async def quit(self, guild_id, user_id, term_id):
         async with self._uow() as repo:
             citizen = await self._actor(repo, guild_id, user_id)
+            await repo.release_officials(citizen.guild_id, self._clock())
             current = (await repo.catalog(citizen.guild_id, citizen.id, self.cap)).current
             if not current or current.id != term_id:
                 raise CareerError("stale")
@@ -252,6 +255,7 @@ class CareerService:
             citizen = await self._actor(repo, self.guild_id, user_id)
             guild = citizen.guild_id
             now = self._clock()
+            await repo.release_officials(guild, now)
             term = await repo.next_due(guild, citizen.id, now)
             if not term:
                 return False
@@ -273,6 +277,7 @@ class CareerService:
 
     async def tick(self):
         async with self._uow() as repo:
+            await repo.release_officials(await repo.ensure_guild(self.guild_id), self._clock())
             due = await repo.due(self.guild_id, self._clock())
         for user_id in due:
             try:

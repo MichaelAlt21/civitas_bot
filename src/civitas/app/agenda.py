@@ -33,6 +33,9 @@ class Diagnostics:
     disputes: int
     overdue_jobs: int
     appeals: int
+    open_cases: int = 0
+    judge_appointed: bool = False
+    pending: tuple[Notice, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,6 +63,7 @@ class Agenda:
     sites: tuple[Site, ...] = ()
     districts: DistrictView = DistrictView()
     poll_links: tuple[tuple[OfficeKind, str], ...] = ()
+    access_revoked: bool = False
 
 
 class AgendaRepository(Protocol):
@@ -109,7 +113,7 @@ class AgendaService:
             if self._operators.allows(guild_id, user_id):
                 diagnostics = await repo.diagnostics(guild_id, now, self._commissioners, self._reviewers, self._arbiters)
             if not await repo.is_allowed(guild_id, user_id):
-                return Agenda(diagnostics=diagnostics)
+                return Agenda(diagnostics=diagnostics, access_revoked=True)
             actor = await repo.get_profile(guild_id, user_id)
             if actor is None or actor.status != CitizenStatus.VERIFIED:
                 return Agenda(diagnostics=diagnostics)

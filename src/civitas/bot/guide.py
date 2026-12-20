@@ -4,6 +4,8 @@ import discord
 from discord import app_commands
 
 from .controls import component_error
+from .history import bind, inherit, remember
+from .panel import reply
 from .localization import message
 
 
@@ -83,7 +85,10 @@ class CommandGuide(discord.ui.View):
         self.forward.label = message(locale, "guide.next")
 
     async def interaction_check(self, interaction):
-        return self.owner == (interaction.guild_id, interaction.user.id)
+        if self.owner != (interaction.guild_id, interaction.user.id):
+            return False
+        inherit(self, interaction)
+        return True
 
     async def on_error(self, interaction, error, item):
         await component_error(interaction, error)
@@ -102,6 +107,11 @@ class CommandGuide(discord.ui.View):
             button.callback = callback
             self.add_item(button)
             self.buttons.append(button)
+        if self.section != "citizen" and "menu" in self.shortcuts:
+            home = discord.ui.Button(label=message(self.locale, "ui.home"), emoji="🏠", row=3)
+            home.callback = self.shortcuts["menu"]
+            self.add_item(home)
+            self.buttons.append(home)
         rows = self.sections[self.section]
         start = self.page * _PAGE_SIZE
         pages = (len(rows) + _PAGE_SIZE - 1) // _PAGE_SIZE
@@ -122,25 +132,44 @@ class CommandGuide(discord.ui.View):
         embed.set_footer(text=f"{self.page + 1} / {pages}")
         return embed
 
+    async def update(self, interaction):
+        if getattr(self, "trail", ()):
+            interaction.extras["trail"] = self.trail[:-1]
+        await interaction.response.edit_message(embed=self.panel(interaction), view=self)
+
+    def panel(self, interaction):
+        remember(interaction, _reopen, self.section, self.page)
+        embed = self.render()
+        before = len(self.children)
+        bind(interaction, self, row=3)
+        self.buttons.extend(self.children[before:])
+        return embed
+
     @discord.ui.select()
     async def choose(self, interaction, select):
         self.section = select.values[0]
         self.page = 0
-        await interaction.response.edit_message(embed=self.render(), view=self)
+        await self.update(interaction)
 
     @discord.ui.button(style=discord.ButtonStyle.secondary)
     async def previous(self, interaction, button):
         self.page = max(0, self.page - 1)
-        await interaction.response.edit_message(embed=self.render(), view=self)
+        await self.update(interaction)
 
     @discord.ui.button(style=discord.ButtonStyle.secondary)
     async def forward(self, interaction, button):
         last = (len(self.sections[self.section]) - 1) // _PAGE_SIZE
         self.page = min(last, self.page + 1)
-        await interaction.response.edit_message(embed=self.render(), view=self)
+        await self.update(interaction)
 
 
-async def show_guide(interaction, tree, guild_scope, command_ids, staff):
+async def _reopen(interaction, section, page):
+    client = interaction.client
+    await show_guide(interaction, client.tree, client.guild_scope, client._command_ids, client.guide_staff,
+                     section=section, page=page)
+
+
+async def show_guide(interaction, tree, guild_scope, command_ids, staff, *, section=None, page=0):
     if interaction.guild_id != guild_scope.id:
         await interaction.response.send_message(message(interaction.locale, "access.wrong_guild"), ephemeral=True)
         return
@@ -150,4 +179,7 @@ async def show_guide(interaction, tree, guild_scope, command_ids, staff):
         office_commands.update(("admin setup", "admin admission"))
     view = CommandGuide(commands, command_ids, interaction.locale, office_commands,
                         owner=(interaction.guild_id, interaction.user.id))
-    await interaction.response.send_message(embed=view.render(), view=view, ephemeral=True)
+    if section in view.sections:
+        view.section = section
+        view.page = min(page, (len(view.sections[section]) - 1) // _PAGE_SIZE)
+    await reply(interaction, embed=view.panel(interaction), view=view)

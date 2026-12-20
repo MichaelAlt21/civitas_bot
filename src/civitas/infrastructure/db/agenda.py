@@ -20,7 +20,7 @@ from civitas.domain.treasury import ContractStatus
 
 from .court_appeal_models import CourtAppealConfirmationRow, CourtAppealRow
 from .court_appeals import PostgresCourtAppealRepository, _appeal_query, _to_appeal
-from .court_case_models import CourtActDecisionRow, CourtCaseRecusalRow, CourtCaseRow, CourtCaseSubstituteRow
+from .court_case_models import CourtActDecisionRow, CourtCaseClosureRow, CourtCaseRecusalRow, CourtCaseRow, CourtCaseSubstituteRow
 from .court_cases import _case_query, _to_case
 from .court_models import CourtAppointmentRow, CourtApprovalRow, CourtNominationRow, CourtRemovalProposalRow
 from .government import _effective_office_end
@@ -176,9 +176,11 @@ class PostgresAgendaRepository(PostgresCourtAppealRepository):
             approved.c.guild_id == gid, approved.c.case_id == sub.case_id,
             approved.c.role == sub.role, approved.c.second_signed_at.is_not(None),
         ).exists()
+        unclosed = ~select(CourtCaseClosureRow.case_id).where(CourtCaseClosureRow.case_id == case.id).exists()
         undecided = ~select(CourtActDecisionRow.case_id).where(
             CourtActDecisionRow.guild_id == gid, CourtActDecisionRow.case_id == case.id,
         ).exists()
+
         def recused(role, incumbent):
             return select(recusal.case_id).where(
                 recusal.guild_id == gid, recusal.case_id == case.id,
@@ -210,7 +212,7 @@ class PostgresAgendaRepository(PostgresCourtAppealRepository):
                 pending = select(sub.id).join(case, case.id == sub.case_id).where(
                     sub.guild_id == gid, case.guild_id == gid, sub.role == role, sub.proposer_id.in_(president),
                     sub.proposer_id != uid, sub.candidate_id != uid, sub.first_senator_id.is_distinct_from(uid),
-                    ~filled, required,
+                    ~filled, unclosed, required,
                 )
                 items.extend(Notice("sign_" + role.lower(), number)
                              for number in await self._session.scalars(pending))
@@ -219,7 +221,7 @@ class PostgresAgendaRepository(PostgresCourtAppealRepository):
                     sub.guild_id == gid, sub.case_id == case.id, sub.role == role,
                     or_(sub.second_signed_at.is_not(None), sub.proposer_id == uid),
                 ).exists()
-                needed = select(case.id).where(case.guild_id == gid, undecided, required, ~proposed)
+                needed = select(case.id).where(case.guild_id == gid, unclosed, undecided, required, ~proposed)
                 items.extend(Notice("replace_" + role.lower(), number)
                              for number in await self._session.scalars(needed))
         return items
@@ -244,7 +246,7 @@ class PostgresAgendaRepository(PostgresCourtAppealRepository):
             (case.for_state | case.against_state) & assigned("PROSECUTOR", "prosecutor" in offices),
         )
         rows = await self._session.execute(_case_query(
-            case.guild_id == gid, CourtActDecisionRow.case_id.is_(None), visible,
+            case.guild_id == gid, CourtActDecisionRow.case_id.is_(None), CourtCaseClosureRow.case_id.is_(None), visible,
         ))
         items = []
         for row in rows:
@@ -288,18 +290,41 @@ class PostgresAgendaRepository(PostgresCourtAppealRepository):
         read_only = await self._session.scalar(select(EconomyMaintenanceRow.read_only).where(
             EconomyMaintenanceRow.guild_id == gid,
         ))
-        disputes = 0
-        for table in (OrderRow, PrivateJobRow):
-            disputes += await self._session.scalar(select(func.count()).select_from(table).where(
+        # Only references and dates. Do not load evidence, submissions or financial details.
+        items = []
+        for table, kind in ((OrderRow, "order_dispute"), (PrivateJobRow, "job_dispute")):
+            rows = await self._session.execute(select(table.id, table.deadline).where(
                 table.guild_id == gid, table.status == "DISPUTED",
             ))
-        late = await self._session.scalar(select(func.count()).select_from(PrivateJobRow).where(
+            items.extend(Notice(kind, number, deadline) for number, deadline in rows)
+        disputes = len(items)
+        late = (await self._session.execute(select(PrivateJobRow.id, PrivateJobRow.deadline).where(
             PrivateJobRow.guild_id == gid, PrivateJobRow.deadline <= now,
             PrivateJobRow.status.in_([PrivateJobStatus.OPEN, PrivateJobStatus.CLAIMED, PrivateJobStatus.SUBMITTED]),
+        ))).all()
+        items.extend(Notice("job_late", number, deadline) for number, deadline in late)
+        claims = await self._session.execute(select(WorkClaimRow.task_id, WorkClaimRow.submitted_at).where(
+            WorkClaimRow.guild_id == gid, WorkClaimRow.status == JobClaimStatus.SUBMITTED,
         ))
-        appeals = await self._session.scalar(select(func.count()).select_from(_open_appeals(gid).subquery()))
+        items.extend(Notice("pending_npc", number, submitted) for number, submitted in claims)
+        appeals = (await self._session.execute(select(CourtAppealRow.case_id, CourtAppealRow.filed_at).where(
+            CourtAppealRow.case_id.in_(_open_appeals(gid)),
+        ))).all()
+        items.extend(Notice("pending_appeal", number, filed) for number, filed in appeals)
+        for vote in await self.list_unfinished_elections(gid):
+            closes = vote.extended_until or vote.closes_at
+            if closes <= now:
+                items.append(Notice("pending_election", vote.id, closes))
+        items.sort(key=lambda item: (item.at or now, item.kind, item.reference))
+        open_cases = await self._session.scalar(select(func.count()).select_from(CourtCaseRow).where(
+            CourtCaseRow.guild_id == gid,
+            ~select(CourtActDecisionRow.case_id).where(CourtActDecisionRow.case_id == CourtCaseRow.id).exists(),
+            ~select(CourtCaseClosureRow.case_id).where(CourtCaseClosureRow.case_id == CourtCaseRow.id).exists(),
+        ))
+        judge = await self.get_active_court_nomination(guild_id, now) if open_cases else None
         return Diagnostics(bool(read_only), len(active & commissioners), len(active & reviewers),
-                           len(active & arbiters), disputes, late, appeals)
+                           len(active & arbiters), disputes, len(late), len(appeals), open_cases,
+                           judge is not None, tuple(items))
 
 
 class PostgresAgendaUnitOfWork:

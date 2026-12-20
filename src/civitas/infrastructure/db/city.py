@@ -128,7 +128,9 @@ class CityRepository(DistrictRepository):
             SELECT count(*) FROM monuments WHERE guild_id=:g AND opened_at < :cut
                 AND (closed_at IS NULL OR closed_at >= :cut)
         """), dict(g=guild, cut=before))
-        return DistrictView(tuple((Facade(row.facade), rules.level(row.clients)) for row in rows), count)
+        return DistrictView(tuple((Facade(row.facade), rules.level(row.clients)) for row in rows), count,
+                            tuple(tuple(r.decor) for r in rows) if any(r.decor for r in rows) else (),
+                            tuple(r.name for r in rows if "ad" in r.decor))
 
     async def district_events(self, guild, start, before):
         rows = await self._session.execute(text("""

@@ -264,7 +264,7 @@ async def test_profile_lists_office_company_and_asset_without_a_balance():
 
     response = interaction.followup.send.await_args
     assert response.kwargs == {"ephemeral": True}
-    assert "Public offices: Senator" in response.args[0]
+    assert "Positions: Senator" in response.args[0]
     assert "Workshop" in response.args[0] and "Office" in response.args[0]
     assert "balance" not in response.args[0].lower()
 
@@ -331,7 +331,7 @@ async def test_departure_tracking_uses_only_configured_guild_and_members_intent(
     [
         (None, USER_ID, "игровом сервере"),
         (GUILD_ID + 1, USER_ID, "игровом сервере"),
-        (GUILD_ID, USER_ID + 1, "пока не допущен"),
+        (GUILD_ID, USER_ID + 1, "Доступ к Civitas отозван"),
     ],
 )
 async def test_wrong_guild_or_denied_user_receives_private_error(

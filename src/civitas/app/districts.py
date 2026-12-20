@@ -43,12 +43,16 @@ class Tower:
     revision: int
     # Only the owner receives the exact remaining number.
     remaining: int | None = None
+    decor: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
 class DistrictView:
     towers: tuple[tuple[Facade, int], ...] = ()
     monuments: int = 0
+    decor: tuple[tuple[str, ...], ...] = ()
+    sponsors: tuple[str, ...] = ()
+    hosts: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -96,7 +100,7 @@ class DistrictService:
                 if actor.id == row.owner_citizen_id:
                     remaining = self._rules.client_thresholds[level-1] - row.clients if level < 4 else 0
                 result.append(Tower(row.id, row.name, row.activity, Facade(row.facade),
-                                    level, row.revision, remaining))
+                                    level, row.revision, remaining, tuple(getattr(row, "decor", ()))))
             return tuple(result)
 
     async def design(self, guild, user, tower, facade, key):

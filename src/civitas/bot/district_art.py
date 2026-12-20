@@ -37,7 +37,7 @@ def _sky(height, base, phase, scene):
     return p
 
 
-def _tower(p, x, base, facade, level, k=1):
+def _tower(p, x, base, facade, level, k=1, decor=()):
     shadow, glass, neon = COLOURS[facade]
     top = base - (96 + 40*level)*k
 
@@ -83,6 +83,22 @@ def _tower(p, x, base, facade, level, k=1):
         p.oval(INK, x, top-7*k, 19*k, 19*k)
         p.oval(neon, x, top-7*k, 16*k, 16*k, outline=True)
         p.star(x, top-7*k, 10*k, neon)
+    if "crown" in decor:
+        p.poly(GOLD, (x-17*k, top+2*k), (x, top-44*k), (x+17*k, top+2*k))
+        p.poly(PAPER, (x-17*k, top+2*k), (x, top-44*k), (x, top+2*k))
+    if "neon" in decor:
+        for i in range(9):
+            y = base - (32+9*i)*k
+            for side in (-1,1):
+                p.oval(("#FF77B8", "#7CFFDC", GOLD)[i%3], x+side*63*k, y, 4*k, 4*k)
+    if "badge" in decor:
+        p.oval(INK, x, base-62*k, 23*k, 23*k)
+        p.star(x, base-62*k, 20*k, GOLD)
+    if "ad" in decor:
+        p.box(GOLD, x-47*k, base-116*k, 94*k, 21*k)
+        p.box(INK, x-45*k, base-114*k, 90*k, 17*k)
+        for offset in (-25, 0, 25):
+            p.star(x+offset*k, base-106*k, 7*k, GOLD)
     p.box(INK, x-88*k, base-27*k, 176*k, 27*k)
     p.box(neon, x-86*k, base-26*k, 172*k, 3*k)
     for j in range(-5, 6):
@@ -141,13 +157,14 @@ def skyline(locale, overview, phase="evening", scene=Conditions()):
     p = _sky(235, 166, phase, scene)
     towers = overview.towers
     # Fit all typical server sizes. Use the tallest silhouettes for larger cities.
-    visible = sorted(towers, key=lambda pair: pair[1], reverse=True)[:18]
+    decorated = [(f, level, overview.decor[i] if overview.decor else ()) for i,(f,level) in enumerate(towers)]
+    visible = sorted(decorated, key=lambda row: ("ad" in row[2], row[1]), reverse=True)[:18]
     visible = visible[::2][::-1] + visible[1::2]
     for x in (45, 617, 665, 1030):
         _trees(p, x, 167, 73)
-    for i, (facade, level) in enumerate(visible):
+    for i, (facade, level, decor) in enumerate(visible):
         x = 330 + (i-(len(visible)-1)/2)*min(108, 538/max(1, len(visible)-1))
-        _tower(p, x, 166, facade, level, min(.48, 5.2/len(visible)))
+        _tower(p, x, 166, facade, level, min(.48, 5.2/len(visible)), decor)
     count = min(3, overview.monuments)
     for i in range(count):
         _plinth(p, 848+(i-(count-1)/2)*117, 166, .63 if count == 1 else .48)
@@ -183,7 +200,7 @@ def gallery(locale, rows, page, people=None, *, phase="evening", scene=Condition
         if historic:
             _plinth(p, x, 388, 1.24)
         else:
-            _tower(p, x, 388, row.facade, row.level)
+            _tower(p, x, 388, row.facade, row.level, decor=row.decor)
     if scene.holidays:
         for x in range(0, WIDTH, 270):
             garland(p, x, x+270, 348, 22, lit=phase in ("evening", "night"))

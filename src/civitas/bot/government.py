@@ -16,11 +16,13 @@ from civitas.app.government import GovernmentError, GovernmentErrorReason, Gover
 from civitas.domain.government import CrisisResolution, Election, ElectionCancellation, ElectionStatus, Impeachment, OfficeKind, OfficeTerm
 
 from . import graphics
+from .history import screen
 from .campaigns import campaign_views, guided_tally, platforms
 from .portraits import Portrait, can_attach, portraits
-from .controls import Action, Actions, Field, Form
+from .controls import Action, Actions, Field, Form, show_prompt
+from .panel import defer_reply, via_menu
 from .localization import command_description, message
-from .responses import proportion_bar, send_lines, send_private_lines, via_menu
+from .responses import proportion_bar, send_lines, send_private_lines
 from .roles import safe_assignable_role, set_member_role
 
 logger = logging.getLogger(__name__)
@@ -232,7 +234,7 @@ async def _send_voter_page(
 
 @asynccontextmanager
 async def _commission_response(interaction: discord.Interaction) -> AsyncIterator[None]:
-    await interaction.response.defer(ephemeral=True, thinking=True)
+    await defer_reply(interaction)
     try:
         yield
     except CitizenshipAccessError as error:
@@ -270,11 +272,12 @@ def add_government_commands(
         return partial(graphics.election, interaction.locale, record, people)
 
     @government.command(name="offices", description=command_description("government.offices"))
+    @screen
     async def offices(interaction: discord.Interaction) -> None:
         if not await _in_guild(interaction, guild_scope):
             return
         private = via_menu(interaction)
-        await interaction.response.defer(thinking=True, **({"ephemeral": True} if private else {}))
+        await defer_reply(interaction, private=private)
         locale = interaction.locale
         terms = await government_service.list_offices(interaction.guild_id, interaction.user.id)
         rows = [_office_row(locale, term) for term in terms]
@@ -317,6 +320,7 @@ def add_government_commands(
         view.button("ui.results", results.callback)
         return view
 
+    @screen
     async def ballots(click):
         async with _commission_response(click):
             polls = await government_service.ballots(click.guild_id, click.user.id)
@@ -337,6 +341,7 @@ def add_government_commands(
                     *platforms(poll.programs), view=view, draw=partial(graphics.ballot, locale, poll, people),
                 )
 
+    @screen
     async def private_result(click, election_id):
         async with _commission_response(click):
             record = await government_service.get_public_result(click.guild_id, click.user.id, election_id)
@@ -359,16 +364,14 @@ def add_government_commands(
 
     @election.command(name="results", description=command_description("election.results"))
     @app_commands.describe(election_id=command_description("election.id"))
+    @screen
     async def results(
         interaction: discord.Interaction, election_id: app_commands.Range[int, 1] | None = None,
     ) -> None:
         if not await _in_guild(interaction, guild_scope):
             return
         private = via_menu(interaction)
-        if private:
-            await interaction.response.defer(thinking=True, ephemeral=True)
-        else:
-            await interaction.response.defer(thinking=True)
+        await defer_reply(interaction, private=private)
         locale = interaction.locale
         if election_id is not None:
             try:
@@ -420,19 +423,19 @@ def add_government_commands(
             preview = Actions(pick)
             preview.button("ui.open", reason, style=discord.ButtonStyle.primary)
             names = " · ".join(f"<@{i}>" for i in identifiers)
-            await pick.response.send_message(
+            await show_prompt(pick,
                 f"**{office_name}** · {message(pick.locale, 'ui.review_members')}\n{names}",
-                view=preview, ephemeral=True, allowed_mentions=discord.AllowedMentions.none(),
+                view=preview, allowed_mentions=discord.AllowedMentions.none(),
             )
 
         users.callback = selected
         selection.add_item(users)
-        await click.response.send_message(
-            message(click.locale, "ui.nominees", office=office_name), view=selection, ephemeral=True,
+        await show_prompt(click,
+            message(click.locale, "ui.nominees", office=office_name), view=selection,
         )
 
     async def poll_instructions(click, *, record):
-        await click.response.defer(ephemeral=True, thinking=True)
+        await defer_reply(click)
         people = await portraits(click, record.candidate_discord_user_ids, photos=False)
         locale = click.locale
         end = record.extended_until or record.closes_at
@@ -517,6 +520,7 @@ def add_government_commands(
     )
 
     @commission.command(name="active", description=command_description("election.commission.active"))
+    @screen
     async def active_elections(interaction: discord.Interaction) -> None:
         async with _commission_response(interaction):
             locale = interaction.locale
@@ -539,6 +543,7 @@ def add_government_commands(
     @app_commands.describe(
         election_id=command_description("election.id"), page=command_description("election.voters.page"),
     )
+    @screen
     async def voters(
         interaction: discord.Interaction, election_id: app_commands.Range[int, 1], page: app_commands.Range[int, 1] = 1,
     ) -> None:
@@ -600,6 +605,7 @@ def add_government_commands(
 
     @commission.command(name="inspect", description=command_description("election.commission.inspect"))
     @app_commands.describe(election_id=command_description("election.id"))
+    @screen
     async def inspect_election(interaction: discord.Interaction, election_id: app_commands.Range[int, 1]) -> None:
         async with _commission_response(interaction):
             record = await government_service.get_election(interaction.guild_id, interaction.user.id, election_id)
@@ -695,13 +701,14 @@ def _add_impeachment_commands(
 ) -> None:
     @government.command(name="impeachment", description=command_description("government.impeachment"))
     @app_commands.describe(impeachment_id=command_description("impeachment.id"))
+    @screen
     async def public_impeachment(
         interaction: discord.Interaction, impeachment_id: app_commands.Range[int, 1],
     ) -> None:
         if not await _in_guild(interaction, guild_scope):
             return
         private = via_menu(interaction)
-        await interaction.response.defer(thinking=True, **({"ephemeral": True} if private else {}))
+        await defer_reply(interaction, private=private)
         locale = interaction.locale
         try:
             record = await service.get_public_impeachment(interaction.guild_id, interaction.user.id, impeachment_id)
@@ -735,6 +742,7 @@ def _add_impeachment_commands(
     @app_commands.describe(
         impeachment_id=command_description("impeachment.id"), page=command_description("election.voters.page"),
     )
+    @screen
     async def impeachment_voters(
         interaction: discord.Interaction, impeachment_id: app_commands.Range[int, 1],
         page: app_commands.Range[int, 1] = 1,

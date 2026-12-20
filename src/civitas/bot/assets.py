@@ -13,15 +13,17 @@ from civitas.domain.assets import Asset, AssetKind, AssetResale, AssetResaleStat
 from civitas.domain.ledger import LedgerError
 from civitas.domain.market import Company
 
+from .history import screen
 from .confirmation import OperationConfirmation, OperationResult
 from .controls import Actions, Field, Form
+from .panel import defer_reply, via_menu
 from .graphics import document
 from .menu_forms import form_button
 from .localization import command_description, message
 from .property_library import PROPERTIES, listing_name, localized, piece_art
 from .property_art import property_card
 from .residences import add_residences
-from .responses import send_private_lines, via_menu
+from .responses import send_private_lines
 
 _ASSET_ERRORS = (CitizenshipAccessError, AssetError, LedgerError)
 
@@ -36,7 +38,7 @@ def _error_reply(locale: discord.Locale, error: CitizenshipAccessError | AssetEr
 
 @asynccontextmanager
 async def _asset_response(interaction: discord.Interaction) -> AsyncIterator[None]:
-    await interaction.response.defer(ephemeral=True, thinking=True)
+    await defer_reply(interaction)
     try:
         yield
     except _ASSET_ERRORS as error:
@@ -130,8 +132,9 @@ def add_asset_commands(
     tree.add_command(assets, guild=guild_scope)
     homes = add_residences(assets, asset_service)
 
+    @screen
     async def templates(click):
-        await click.response.defer(ephemeral=True, thinking=True)
+        await defer_reply(click)
         if not asset_service.can_issue(click.guild_id, click.user.id):
             await send_private_lines(click, message(click.locale, "assets.error.staff_required"))
             return
@@ -186,6 +189,7 @@ def add_asset_commands(
     @app_commands.describe(
         asset_id=command_description("assets.asset_id"), page=command_description("assets.page")
     )
+    @screen
     async def catalog(
         interaction: discord.Interaction,
         asset_id: app_commands.Range[int, 1] | None = None,
@@ -203,7 +207,7 @@ def add_asset_commands(
                     view.button("ui.buy_company", partial(buy.callback, asset_id=asset.id, buyer_company_id=companies[0].id))
                 elif len(companies) > 1:
                     async def company_page(click, *, page=1):
-                        await click.response.defer(ephemeral=True, thinking=True)
+                        await defer_reply(click)
 
                         async def choose_company(selection, company_id):
                             await buy.callback(selection, asset.id, company_id)
@@ -249,6 +253,7 @@ def add_asset_commands(
     @app_commands.describe(
         company_id=command_description("assets.company_id"), page=command_description("assets.page")
     )
+    @screen
     async def mine(
         interaction: discord.Interaction,
         company_id: app_commands.Range[int, 1] | None = None,
@@ -261,6 +266,8 @@ def add_asset_commands(
             )
             command = "/assets mine" if company_id is None else f"/assets mine company_id:{company_id}"
             view = Actions(interaction)
+
+            @screen
             async def certificate(click, asset_id):
                 async with _asset_response(click):
                     current = await asset_service.list_owned_assets(
@@ -469,6 +476,7 @@ def _add_resale_commands(
     @app_commands.describe(
         offer_id=command_description("assets.resale_offer_id"), page=command_description("assets.page")
     )
+    @screen
     async def resale(
         interaction: discord.Interaction,
         offer_id: app_commands.Range[int, 1] | None = None,

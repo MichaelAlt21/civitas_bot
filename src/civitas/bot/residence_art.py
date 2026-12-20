@@ -40,7 +40,92 @@ def draw_piece(p, kind, x, base, scale=1):
         p.star(x+a*scale, base+b*scale, r*scale, PAPER)
 
     oval(INK, 0, 0, 57, 4)
-    if kind == "beacon":
+    if kind == "bathtub":
+        for a in (-35, 28):
+            box(BRASS, a, -19, 9, 18)
+            oval(GOLD, a+4, -3, 7, 4)
+        line(GOLD, 7, (-43,-55),(-43,-83),(-22,-83),(-22,-74))
+        oval(MINT, -22, -66, 3, 5)
+        poly(BRASS, (-58,-51),(58,-51),(46,-21),(31,-12),(-31,-12),(-46,-21))
+        poly(GOLD, (-50,-48),(43,-48),(32,-21),(-31,-21))
+        oval(PALE, 0,-54,61,11)
+        oval(ICE, 0,-54,52,6)
+        for a,b,r in ((6,-64,10),(21,-70,13),(37,-63,7),(4,-80,5)):
+            oval(PAPER,a,b,r,r)
+        star(-34,-36,10)
+    elif kind == "chair":
+        fabric = RED
+        for a in (-38,28):
+            box(BRASS,a,-21,10,21)
+        oval(fabric,0,-67,40,36)
+        box(fabric,-40,-68,80,45)
+        for a in (-17,0,17):
+            oval(PALE,a,-70,3,3)
+        box(OAK,-48,-42,96,25)
+        box("#F58260",-43,-46,86,15)
+        for a in (-42,42):
+            oval(fabric,a,-41,11,18)
+            oval(GOLD,a,-43,4,4)
+        box(BRASS,-40,-23,80,4)
+    elif kind == "cat":
+        line(PALE, 9, (20,-8),(45,-23),(48,-40),(40,-48))
+        oval(PAPER,0,-29,28,28)
+        poly(PAPER,(-26,-65),(-29,-97),(-8,-83),(8,-83),(29,-97),(26,-65))
+        oval(PAPER,0,-66,28,23)
+        for a in (-11,11):
+            oval(JADE,a,-68,5,6)
+            oval(INK,a,-68,2,5)
+            oval(PALE,a,-5,11,5)
+        oval(RED,0,-58,4,3)
+        box(RED,-22,-49,44,6)
+        oval(GOLD,0,-42,6,6)
+    elif kind == "key":
+        box(BRASS,-38,-8,76,8)
+        oval(GOLD,0,-78,24,24)
+        oval(INK,0,-78,15,15)
+        box(GOLD,-5,-58,10,51)
+        for h in (-22,-12):
+            box(PALE,0,h,20,6)
+        star(-15,-92,7)
+    elif kind in ("model", "cabinet"):
+        box(OAK,-42,-85,84,85)
+        box(JADE,-36,-79,72,71)
+        for h in (-65,-33):
+            for a in (-21,0,21):
+                box(ICE,a-5,h,9,16)
+            box(GOLD,-39,h+16,78,4)
+        if kind == "model":
+            poly(GOLD,(-51,-82),(0,-111),(51,-82))
+        else:
+            box(BRASS,-45,-91,90,7)
+    elif kind == "cup":
+        oval(BRASS,0,-71,43,21)
+        oval(INK,0,-71,37,14)
+        poly(GOLD,(-31,-95),(31,-95),(20,-44),(0,-30),(-20,-44))
+        box(BRASS,-6,-38,12,33)
+        box(GOLD,-31,-11,62,11)
+        star(0,-66,13)
+    elif kind in ("piano", "film"):
+        box(INK,-48,-55,96,48)
+        if kind == "piano":
+            oval(INK,0,-60,48,25)
+            for a in range(-42,42,12):
+                box(PAPER,a,-47,10,26)
+                box(INK,a+8,-47,5,13)
+            for a in (-39,34):
+                box(BRASS,a,-15,6,15)
+        else:
+            line(INK,17,(-45,-64),(43,-92))
+            for a in range(-38,45,20):
+                line(PALE,7,(a,-57),(a+6,-47))
+                line(PALE,7,(a,-72-a*.3),(a+6,-62-a*.3))
+            star(0,-28,15)
+    elif kind == "baton":
+        box(BRASS,-36,-8,72,8)
+        line(PAPER,4,(-20,-5),(29,-97))
+        line(GOLD,12,(-20,-5),(-6,-31))
+        star(29,-97,9)
+    elif kind == "beacon":
         oval(BRASS, 0, -82, 28, 28)
         oval(PALE, 0, -82, 23, 23)
         poly(INK, (-28, 0), (-15, -75), (15, -75), (28, 0))

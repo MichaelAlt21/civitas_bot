@@ -59,18 +59,18 @@ class CitizensService[Repository: CitizensRepository]:
         unit_of_work: Callable[[], AbstractAsyncContextManager[Repository]],
         *,
         guild_id: int,
-        allowed_user_ids: Iterable[int] = (),
+        allowed_user_ids: Iterable[int] | None = None,
         authorize_admission: Callable[[int | None, int], Awaitable[None]] | None = None,
         fund_verified: Callable[[Repository, Citizen], Awaitable[object]] | None = None,
     ) -> None:
         if not is_discord_id(guild_id):
             raise ValueError("guild_id must be a Discord snowflake")
-        allowed_ids = tuple(allowed_user_ids)
+        allowed_ids = tuple(allowed_user_ids) if allowed_user_ids is not None else ()
         if not all(is_discord_id(user_id) for user_id in allowed_ids):
             raise ValueError("allowed_user_ids must contain Discord snowflakes")
         self._unit_of_work = unit_of_work
         self._guild_id = guild_id
-        self._allowed_user_ids = frozenset(allowed_ids)
+        self._allowed_user_ids = frozenset(allowed_ids) if allowed_user_ids is not None else None
         self._authorize_admission = authorize_admission
         self._fund_verified = fund_verified
 
@@ -80,17 +80,18 @@ class CitizensService[Repository: CitizensRepository]:
             return
         if not is_discord_id(guild_id) or guild_id != self._guild_id:
             raise CitizenshipAccessError(AccessDeniedReason.WRONG_GUILD)
-        if not is_discord_id(user_id) or user_id not in self._allowed_user_ids:
+        if not is_discord_id(user_id) or (self._allowed_user_ids is not None and user_id not in self._allowed_user_ids):
             raise CitizenshipAccessError(AccessDeniedReason.NOT_ALLOWED)
 
     async def register(self, guild_id: int | None, user_id: int) -> RegistrationResult:
         await self.authorize(guild_id, user_id)
+        source = "discord_allowlist" if self._allowed_user_ids is not None else "discord_registration"
         async with self._unit_of_work() as repository:
             now = datetime.now(UTC)
             citizen, created = await repository.get_or_create_verified(self._guild_id, user_id, now)
             if created:
                 await repository.append_audit(
-                    CitizenAuditEvent(citizen, CitizenAuditAction.REGISTERED, now, "discord_allowlist")
+                    CitizenAuditEvent(citizen, CitizenAuditAction.REGISTERED, now, source)
                 )
                 outcome = RegistrationOutcome.CREATED
             elif citizen.status == CitizenStatus.LEFT:
@@ -98,7 +99,7 @@ class CitizensService[Repository: CitizensRepository]:
                 citizen = replace(citizen, status=CitizenStatus.VERIFIED, verified_at=now)
                 await repository.update_citizen_status(citizen)
                 await repository.append_audit(
-                    CitizenAuditEvent(citizen, CitizenAuditAction.RESTORED, now, "discord_allowlist")
+                    CitizenAuditEvent(citizen, CitizenAuditAction.RESTORED, now, source)
                 )
                 outcome = RegistrationOutcome.RESTORED
             else:

@@ -1,4 +1,4 @@
-"""Manage the guild's registration and election admission list."""
+"""Manage exceptions to open guild admission."""
 
 from collections.abc import Callable, Iterable
 from contextlib import AbstractAsyncContextManager
@@ -30,7 +30,7 @@ class AdmissionRepository(Protocol):
 
     async def is_allowed(self, guild_id: int, user_id: int) -> bool: ...
 
-    async def list_allowed(self, guild_id: int, *, limit: int, offset: int) -> tuple[int, ...]: ...
+    async def list_revoked(self, guild_id: int, *, limit: int, offset: int) -> tuple[int, ...]: ...
 
     async def set_allowed(
         self, guild_id: int, user_id: int, *, allowed: bool, actor_user_id: int, reason: str,
@@ -61,14 +61,14 @@ class AdmissionService:
             if not await repository.is_allowed(self._guild_id, user_id):
                 raise CitizenshipAccessError(AccessDeniedReason.NOT_ALLOWED)
 
-    async def list_allowed(
+    async def list_revoked(
         self, guild_id: int | None, actor_user_id: int, *, administrator: bool, page: int = 1,
     ) -> tuple[int, ...]:
         self._require_administrator(guild_id, actor_user_id, administrator)
         if type(page) is not int or not 1 <= page <= ADMISSION_MAX_PAGE:
             raise AdmissionError(AdmissionErrorReason.INVALID_PAGE)
         async with self._unit_of_work() as repository:
-            return await repository.list_allowed(
+            return await repository.list_revoked(
                 self._guild_id, limit=ADMISSION_PAGE_SIZE, offset=(page - 1) * ADMISSION_PAGE_SIZE,
             )
 

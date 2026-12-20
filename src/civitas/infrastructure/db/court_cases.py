@@ -21,7 +21,7 @@ from civitas.domain.ledger import LedgerError, LedgerErrorReason, TransactionKin
 from .admission_models import AdmittedUserRow
 from .court import PostgresCourtRepository
 from .court_appeal_models import CourtAppealConfirmationRow, CourtAppealRow
-from .court_case_models import CourtActDecisionRow, CourtCaseRecusalRow, CourtCaseRow, CourtCaseSubstituteRow, CourtHearingRow
+from .court_case_models import CourtActDecisionRow, CourtCaseClosureRow, CourtCaseRecusalRow, CourtCaseRow, CourtCaseSubstituteRow, CourtHearingRow
 from .law import PostgresLawRepository, appeal_overturned
 from .law_models import LawRevisionRow
 from .ledger import PostgresLedgerRepository, active_custody_at
@@ -45,7 +45,7 @@ def _case_query(*criteria: ColumnElement[bool]):
             CourtCaseSubstituteRow.guild_id == CourtCaseRow.guild_id,
             CourtCaseSubstituteRow.case_id == CourtCaseRow.id,
             CourtCaseSubstituteRow.second_signed_at.is_not(None),
-            (substitute.status != CitizenStatus.VERIFIED.value) | AdmittedUserRow.discord_user_id.is_(None),
+            (substitute.status != CitizenStatus.VERIFIED.value) | AdmittedUserRow.allowed.is_(False),
         )
         .correlate(CourtCaseRow, GuildRow).exists()
     )
@@ -62,6 +62,7 @@ def _case_query(*criteria: ColumnElement[bool]):
             CourtCaseRow, filer.discord_user_id, respondent.discord_user_id,
             latest_hearing.c.hearing_at, latest_hearing.c.judge_citizen_id, LawRevisionRow.act_kind,
             CourtActDecisionRow.outcome, CourtAppealRow.case_id, CourtAppealConfirmationRow.outcome, unavailable,
+            CourtCaseClosureRow.closed_at, CourtCaseClosureRow.reason,
         )
         .select_from(CourtCaseRow)
         .join(GuildRow, GuildRow.id == CourtCaseRow.guild_id)
@@ -79,6 +80,7 @@ def _case_query(*criteria: ColumnElement[bool]):
             CourtActDecisionRow,
             (CourtActDecisionRow.guild_id == CourtCaseRow.guild_id) & (CourtActDecisionRow.case_id == CourtCaseRow.id),
         )
+        .outerjoin(CourtCaseClosureRow, CourtCaseClosureRow.case_id == CourtCaseRow.id)
         .outerjoin(CourtAppealRow, CourtAppealRow.case_id == CourtCaseRow.id)
         .outerjoin(CourtAppealConfirmationRow, (
             (CourtAppealConfirmationRow.case_id == CourtCaseRow.id)
@@ -99,6 +101,8 @@ def _to_case(
     appealed_id: int | None,
     appeal_outcome: str | None,
     unavailable: bool,
+    closed_at: datetime | None,
+    closure_reason: str | None,
 ) -> CourtCase:
     return CourtCase(
         id=row.id,
@@ -116,7 +120,8 @@ def _to_case(
         filed_at=row.filed_at.astimezone(UTC),
         hearing_at=hearing_at.astimezone(UTC) if hearing_at is not None else None,
         scheduled_by_citizen_id=judge_citizen_id,
-        paused=administrative_outcome is None and unavailable,
+        paused=closed_at is None and administrative_outcome is None and unavailable,
+        closed_at=closed_at, closure_reason=closure_reason,
         appeal_status=AppealStatus(appeal_outcome or "PENDING") if appealed_id is not None else None,
         act_kind=ActKind(act_kind) if act_kind is not None else None,
         administrative_outcome=(
@@ -309,10 +314,20 @@ class PostgresCourtCaseRepository(PostgresCourtRepository, PostgresLawRepository
         ))).one_or_none()
         return _to_case(*result) if result is not None else None
 
-    async def list_cases(self, discord_guild_id: int, *, limit: int, offset: int) -> tuple[CourtCase, ...]:
-        rows = await self._session.execute(_case_query(
-            GuildRow.discord_guild_id == Decimal(discord_guild_id),
-        ).order_by(CourtCaseRow.id.desc()).limit(limit).offset(offset))
+    async def add_closure(self, case: CourtCase, user_id: int, reason: str, now: datetime) -> None:
+        await self._session.execute(insert(CourtCaseClosureRow).values(
+            case_id=case.id, guild_id=case.guild_id, case_filed_at=case.filed_at,
+            operator_discord_user_id=Decimal(user_id), reason=reason, closed_at=now,
+        ))
+
+    async def list_cases(
+        self, discord_guild_id: int, *, limit: int, offset: int, open_only: bool = False,
+    ) -> tuple[CourtCase, ...]:
+        query = _case_query(GuildRow.discord_guild_id == Decimal(discord_guild_id))
+        if open_only:
+            query = query.where(CourtActDecisionRow.case_id.is_(None), CourtCaseClosureRow.case_id.is_(None))
+        order = CourtCaseRow.id.asc() if open_only else CourtCaseRow.id.desc()
+        rows = await self._session.execute(query.order_by(order).limit(limit).offset(offset))
         return tuple(_to_case(*row) for row in rows)
 
     async def get_act_decision(self, discord_guild_id: int, case_id: int) -> AdministrativeDecision | None:

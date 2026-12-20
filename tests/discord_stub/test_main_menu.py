@@ -554,3 +554,458 @@ async def test_arbiter_shortcut_and_return_after_access_changes(bot):
     await button(listing["view"], "К разделу").callback(back)
     refreshed = back.edit_original_response.await_args.kwargs["view"]
     assert refreshed.section == "home" and "arbiter" not in refreshed.sections
+
+
+def panel_click(bot, *, modal=False, private=True):
+    request = interaction(bot)
+    request.message = SimpleNamespace(id=777, flags=discord.MessageFlags(ephemeral=private))
+    if modal:
+        request.type = discord.InteractionType.modal_submit
+    return request
+
+
+def updated_panel(request, *, immediate=False):
+    request.response.send_message.assert_not_awaited()
+    request.followup.send.assert_not_awaited()
+    if immediate:
+        request.response.defer.assert_not_awaited()
+        edit = request.response.edit_message
+    else:
+        request.response.defer.assert_awaited_once_with()
+        edit = request.edit_original_response
+    edit.assert_awaited_once()
+    options = edit.await_args.kwargs
+    assert "ephemeral" not in options and "file" not in options
+    return options
+
+
+async def test_menu_report_elections_text_and_return_replace_all_fields(bot):
+    panel = (await personal_menu(bot, Agenda(True)))["view"]
+    for name, values in (("treasury report", {"previous": True}), ("election results", {"election_id": 3})):
+        request = panel_click(bot, modal=True)
+        await panel.commands[name].callback(request, **values)
+        data = updated_panel(request)
+        assert data["content"] is None and data["embed"].image.url == "attachment://civitas.png"
+        assert len(data["attachments"]) == 1
+        assert data["attachments"][0].filename == "civitas.png"
+    text = panel_click(bot)
+    text.app_permissions = discord.Permissions.none()
+    await panel.commands["assets catalog"].callback(text)
+    data = updated_panel(text)
+    assert data["content"] and data["embed"] is None and data["attachments"] == []
+    home = panel_click(bot)
+    await button(data["view"], "Главное меню").callback(home)
+    assert isinstance(updated_panel(home)["view"], MainMenu)
+
+
+@pytest.mark.parametrize("modal", (False, True))
+async def test_public_origin_never_becomes_a_private_screen(bot, modal):
+    request = panel_click(bot, modal=modal, private=False)
+    await bot.tree.get_command("treasury", guild=bot.guild_scope).get_command("report").callback(request)
+    request.response.defer.assert_awaited_once_with(ephemeral=True, thinking=True)
+    request.edit_original_response.assert_not_awaited()
+    request.response.edit_message.assert_not_awaited()
+    request.followup.send.assert_awaited_once()
+    assert request.followup.send.await_args.kwargs["ephemeral"]
+
+
+async def test_form_retry_preview_and_receipt_stay_on_panel(bot):
+    panel = await menu(bot)
+    opening = panel_click(bot)
+    await panel._launch(opening, name="wallet transfer")
+    form = opening.response.send_modal.await_args.args[0]
+    user = Mock(spec=discord.Member, guild=bot.guild_scope, id=200)
+    form.fields[0][1]._values = [user]
+    form.fields[1][1]._value = "-1"
+    invalid = panel_click(bot, modal=True)
+    await form.on_submit(invalid)
+    error = updated_panel(invalid, immediate=True)
+    assert error["attachments"] == [] and error["embed"] is None
+    retry = panel_click(bot)
+    await button(error["view"], message("ru", "menu.retry")).callback(retry)
+    fixed = retry.response.send_modal.await_args.args[0]
+    fixed.fields[0][1]._values = [user]
+    fixed.fields[1][1]._value = "10"
+    valid = panel_click(bot, modal=True)
+    await fixed.on_submit(valid)
+    preview = updated_panel(valid)
+    assert preview["attachments"] == [] and preview["content"] is None
+    bot._wallet_service.transfer.assert_not_awaited()
+    confirm = panel_click(bot)
+    bot._wallet_service.transfer.return_value.transaction_id = 555
+    await preview["view"].confirm.callback(confirm)
+    receipt = updated_panel(confirm)
+    bot._wallet_service.transfer.assert_awaited_once()
+    assert button(receipt["view"], "Главное меню")
+    duplicate = panel_click(bot)
+    await preview["view"].confirm.callback(duplicate)
+    duplicate.response.send_message.assert_not_awaited()
+    duplicate.edit_original_response.assert_not_awaited()
+    bot._wallet_service.transfer.assert_awaited_once()
+
+
+@pytest.mark.parametrize("cancel", (False, True))
+async def test_plain_confirmation_keeps_result_navigation(bot, cancel):
+    from civitas.bot.controls import confirm_action
+    from civitas.bot.panel import defer_reply
+    from civitas.bot.responses import send_private_lines
+
+    async def action(click):
+        await defer_reply(click)
+        await send_private_lines(click, "Done")
+
+    prompt = panel_click(bot)
+    await confirm_action(prompt, "Proceed?", action)
+    view = updated_panel(prompt, immediate=True)["view"]
+    decision = panel_click(bot)
+    await view.children[int(cancel)].callback(decision)
+    result = updated_panel(decision, immediate=cancel)
+    assert button(result["view"], "Главное меню")
+    prompt.edit_original_response.assert_not_awaited()
+
+
+async def test_repeat_menu_retires_only_same_users_previous_menu_in_channel(bot):
+    async def open_menu(identifier, uid=100, channel=5):
+        request = interaction(bot, uid=uid)
+        request.id = identifier
+        request.type = discord.InteractionType.application_command
+        request.channel_id = channel
+        request.expires_at = discord.utils.utcnow() + timedelta(minutes=15)
+        request.is_expired = Mock(return_value=False)
+        request.delete_original_response = AsyncMock()
+        await bot.tree.get_command("menu", guild=bot.guild_scope).callback(request)
+        assert request.response.send_message.await_args.kwargs["ephemeral"]
+        return request
+
+    first = await open_menu(1)
+    other = await open_menu(2, uid=200)
+    elsewhere = await open_menu(3, channel=6)
+    latest = await open_menu(4)
+    first.delete_original_response.assert_awaited_once()
+    for request in (other, elsewhere, latest):
+        request.delete_original_response.assert_not_awaited()
+
+
+async def press(bot, panel, label, *, locale=discord.Locale.russian):
+    request = panel_click(bot)
+    request.locale = locale
+    assert await panel.interaction_check(request)
+    await button(panel, label).callback(request)
+    return request
+
+
+@pytest.mark.parametrize("locale", [discord.Locale.russian, discord.Locale.american_english])
+async def test_back_reloads_each_wallet_screen_and_stops_at_home(bot, locale):
+    menu_view = (await personal_menu(bot, Agenda(True), locale))["view"]
+    bot._wallet_service.balance.side_effect = [250, 240]
+    bot._wallet_service.history.return_value = []
+    opening = panel_click(bot)
+    opening.locale = locale
+    await menu_view._launch(opening, name="wallet balance")
+    balance = updated_panel(opening)["view"]
+    history = updated_panel(await press(bot, balance, message(locale, "wallet.history.button"), locale=locale))
+    back = message(locale, "ui.back")
+    fresh = updated_panel(await press(bot, history["view"], back, locale=locale))
+    assert "240" in fresh["embed"].description
+    assert bot._wallet_service.balance.await_count == 2
+    home = updated_panel(await press(bot, fresh["view"], back, locale=locale))["view"]
+    assert isinstance(home, MainMenu) and home.section == "home"
+    assert not any(getattr(item, "label", None) == back for item in home.children)
+
+
+@pytest.mark.parametrize("commit", [False, True])
+async def test_back_across_modal_never_replays_transfer(bot, commit):
+    menu_view = (await personal_menu(bot, Agenda(True)))["view"]
+    bot._wallet_service.balance.return_value = 250
+    opening = panel_click(bot)
+    await menu_view._launch(opening, name="wallet balance")
+    balance = updated_panel(opening)["view"]
+    request = await press(bot, balance, "Перевести")
+    form = request.response.send_modal.await_args.args[0]
+    form.fields[0][1]._values = [Mock(spec=discord.Member, guild=bot.guild_scope, id=200)]
+    form.fields[1][1]._value = "10"
+    submission = panel_click(bot, modal=True)
+    await form.on_submit(submission)
+    preview = updated_panel(submission)["view"]
+    panel = preview
+    if commit:
+        bot._wallet_service.transfer.return_value.transaction_id = 555
+        panel = updated_panel(await press(bot, preview, preview.confirm.label))["view"]
+    restored = updated_panel(await press(bot, panel, "Назад"))
+    assert preview.is_finished()
+    assert button(restored["view"], "Перевести")
+    assert bot._wallet_service.transfer.await_count == int(commit)
+    bot._wallet_service.prepare_transfer.assert_awaited_once()
+
+
+async def test_back_to_jobs_page_after_refresh_and_claim():
+    from test_job_commands import TASK, CLAIM, JobDetail
+
+    service = AsyncMock()
+    service.list_tasks.return_value = (TASK,)
+    service.get_task_details.return_value = JobDetail(TASK, None, available=True)
+    service.claim.return_value = CLAIM
+    bot = create_bot(citizens_service=AsyncMock(), guild_id=101)
+    jobs.add_job_commands(bot.tree, guild_scope=bot.guild_scope, job_service=service)
+    panel = (await personal_menu(bot, Agenda(True)))["view"]
+    opening = panel_click(bot)
+    assert await panel.interaction_check(opening)
+    await panel.commands["jobs list"].callback(opening, page=2)
+    listing = updated_panel(opening)["view"]
+    assert button(listing, "Пред. страница") is not button(listing, "Назад")
+    picker = next(item for item in listing.children if isinstance(item, discord.ui.Select))
+    picker._values = [str(TASK.id)]
+    select = panel_click(bot)
+    assert await listing.interaction_check(select)
+    await picker.callback(select)
+    detail = updated_panel(select)["view"]
+    refreshed = updated_panel(await press(bot, detail, "Обновить"))["view"]
+    result = updated_panel(await press(bot, refreshed, message("ru", "ui.claim")))["view"]
+    service.get_task_details.return_value = JobDetail(TASK, None, available=False)
+    current = updated_panel(await press(bot, result, "Назад"))["view"]
+    assert not any(getattr(item, "label", None) == message("ru", "ui.claim") for item in current.children)
+    restored = updated_panel(await press(bot, current, "Назад"))["view"]
+    assert button(restored, "Пред. страница")
+    service.list_tasks.assert_awaited_with(101, 100, page=2)
+    assert service.list_tasks.await_count == 2
+    service.claim.assert_awaited_once()
+
+
+async def test_back_rechecks_office_and_rejects_another_player(bot):
+    panel = (await personal_menu(bot, Agenda(True, ("arbiter",))))["view"]
+    await panel._navigate(panel_click(bot), section="arbiter")
+    queue = updated_panel(await press(bot, panel, "Очередь споров"))["view"]
+    outsider = panel_click(bot)
+    outsider.user.id = 200
+    assert not await queue.interaction_check(outsider)
+    assert not outsider.extras
+    bot.agenda_service.load.return_value = Agenda(True)
+    refreshed = updated_panel(await press(bot, queue, "Назад"))["view"]
+    assert refreshed.section == "home" and "arbiter" not in refreshed.sections
+
+
+async def test_back_preserves_long_text_page_and_fits_navigation(bot):
+    from civitas.bot.controls import Actions
+    from civitas.bot.history import screen
+    from civitas.bot.panel import defer_reply
+    from civitas.bot.responses import send_private_lines
+
+    panel = (await personal_menu(bot, Agenda(True)))["view"]
+    bot._wallet_service.balance.return_value = 200
+
+    @screen
+    async def document(request):
+        await defer_reply(request)
+        view = Actions(request)
+        view.button("ui.balance", panel.commands["wallet balance"].callback)
+        await send_private_lines(request, "a" * 1700, "b" * 1700, view=view)
+
+    opening = panel_click(bot)
+    assert await panel.interaction_check(opening)
+    opening.extras["menu_section"] = "case"
+    await document(opening)
+    card = updated_panel(opening)["view"]
+    assert all(len(row["components"]) <= 5 for row in card.to_components())
+    next_page = panel_click(bot)
+    assert await card.interaction_check(next_page)
+    await next(item for item in card.children if str(getattr(item, "emoji", "")) == "▶️").callback(next_page)
+    assert updated_panel(next_page)["embed"].description == "b" * 1700
+    wallet = updated_panel(await press(bot, card, message("ru", "ui.balance")))["view"]
+    previous = updated_panel(await press(bot, wallet, "Назад"))
+    assert previous["embed"].description == "b" * 1700
+    assert button(previous["view"], "2 / 2").disabled
+    assert button(previous["view"], "Назад")
+
+
+async def test_back_returns_to_guide_section_then_menu(bot):
+    panel = (await personal_menu(bot, Agenda(True)))["view"]
+    opening = panel_click(bot)
+    await panel._launch(opening, name="help")
+    guide = updated_panel(opening, immediate=True)["view"]
+    switch = panel_click(bot)
+    assert await guide.interaction_check(switch)
+    guide.choose._values = ["wallet"]
+    await guide.choose.callback(switch)
+    bot._wallet_service.balance.return_value = 250
+    wallet = updated_panel(await press(bot, guide, message("ru", "ui.balance")))["view"]
+    restored = updated_panel(await press(bot, wallet, "Назад"), immediate=True)["view"]
+    assert restored.section == "wallet"
+    assert updated_panel(await press(bot, restored, "Назад"))["view"].section == "home"
+
+
+async def test_revoked_player_sees_reason_and_refresh_but_no_registration(bot):
+    payload = await personal_menu(bot, Agenda(access_revoked=True))
+    view = payload["view"]
+    assert "Доступ к Civitas отозван" in payload["embed"].description
+    assert "citizen register" not in view.commands and "admin admission list" in view.commands
+    assert not any(getattr(item, "label", None) == "Стать гражданином" for item in view.children)
+    bot.agenda_service.load.return_value = Agenda()
+    updated = updated_panel(await press(bot, view, "Обновить"))
+    assert button(updated["view"], "Стать гражданином")
+
+
+@pytest.mark.parametrize("locale", [discord.Locale.russian, discord.Locale.american_english])
+async def test_operator_panel_has_one_message_and_confirmed_actions(locale):
+    cases = AsyncMock()
+    case = court.CaseSummary(42, court.CaseKind.CIVIL, None, START, None)
+    cases.operator_cases.return_value = (case,)
+    cases.operator_case.return_value = case
+    maintenance = AsyncMock()
+    maintenance.status.return_value = False
+    maintenance.set_read_only.return_value = SimpleNamespace(enabled=True, changed=True)
+    bot = create_bot(citizens_service=AsyncMock(), guild_id=101)
+    admin.add_admin_commands(bot.tree, guild_scope=bot.guild_scope, case_service=cases,
+                             maintenance_service=maintenance, audit_service=AsyncMock())
+    bot.guide_staff = {prefix: {100} for prefix in ("admin cases", "admin maintenance", "admin audit")}
+    outsider = await menu(bot, uid=200, administrator=True, locale=locale)
+    assert "admin cases" not in outsider.commands and "diagnostics" not in outsider.sections
+    pending = tuple(Notice("pending_npc", i + 1, START) for i in range(19))
+    data = Agenda(diagnostics=Diagnostics(False, 0, 0, 0, 0, 0, 0, 1, False, pending))
+    panel = (await personal_menu(bot, data, locale))["view"]
+
+    async def choose(view, value):
+        picker = next(item for item in view.children if isinstance(item, discord.ui.Select))
+        picker._values = [value]
+        request = panel_click(bot)
+        request.locale = locale
+        assert await view.interaction_check(request)
+        await picker.callback(request)
+        return updated_panel(request)
+
+    async def click(view, key):
+        return await press(bot, view, message(locale, key), locale=locale)
+
+    async def fill(view, key):
+        request = await click(view, key)
+        modal = request.response.send_modal.await_args.args[0]
+        modal.inputs[0][1]._value = "Test **reason** @everyone"
+        submit = panel_click(bot, modal=True)
+        submit.locale = locale
+        assert await modal.interaction_check(submit)
+        await modal.on_submit(submit)
+        result = updated_panel(submit, immediate=True)
+        assert "@everyone" not in result["content"]
+        return result["view"]
+
+    dashboard = await choose(panel, "diagnostics")
+    assert message(locale, "desk.no_judge") in dashboard["embed"].description
+    assert len(panel.to_components()) <= 5
+    second = updated_panel(await click(panel, "guide.next"))
+    assert second["embed"].description != dashboard["embed"].description
+    listing = updated_panel(await click(panel, "desk.cases"))["view"]
+    details = (await choose(listing, "42"))["view"]
+    confirmation = await fill(details, "operator.close")
+    cases.close_case.assert_not_awaited()
+    result = updated_panel(await click(confirmation, "ui.confirm"))
+    cases.close_case.assert_awaited_once_with(101, 100, 42, reason="Test **reason** @everyone", expected_hearing_at=None)
+    assert "42" in result["embed"].description
+    restored = updated_panel(await click(result["view"], "ui.back"))
+    assert cases.operator_cases.await_count == 2
+    panel = updated_panel(await click(restored["view"], "ui.back"))["view"]
+    assert panel.section == "diagnostics" and panel.page == 1
+    status = updated_panel(await click(panel, "desk.maintenance"))["view"]
+    confirmation = await fill(status, "operator.pause")
+    maintenance.set_read_only.assert_not_awaited()
+    resumed = updated_panel(await click(confirmation, "ui.confirm"))
+    maintenance.set_read_only.assert_awaited_once_with(101, 100, enabled=True, reason="Test **reason** @everyone")
+    button(resumed["view"], message(locale, "operator.resume"))
+
+
+@pytest.mark.parametrize("locale", [discord.Locale.russian, discord.Locale.american_english])
+async def test_d20_and_company_cards_in_one_menu_message(bot, locale):
+    from civitas.app.dice import Energy, DiceRules
+    from civitas.app.exchange import Board
+    from civitas.app.rewards import IMPORTS
+    from civitas.bot.exchange import add_exchange
+
+    service = AsyncMock()
+    service.rules = DiceRules()
+    service.catalog = IMPORTS
+    service.market.return_value = (None,{})
+    service.policy = Mock()
+    service.policy.allows.return_value = True
+    service.positions.return_value = ([], SimpleNamespace(id=1, name="Studio"), (), 10)
+    jobs_group = bot.tree.get_command("jobs", guild=bot.guild_scope)
+    admin_group = bot.tree.get_command("admin", guild=bot.guild_scope)
+    add_exchange(jobs_group, admin_group, service, "₵", companies=True)
+    bot.guide_staff["admin exchange"] = {100}
+    task = SimpleNamespace(id=42, round_no=1, tier=3, target=20, size=1, code="baths", reward=5,
+                           expires_at=START, waiting=[], batch="manual:1")
+    mods = {"age": 2, "team": 3, "practice": 2}
+    service.board.return_value = Board(Energy(), (task,), {42:mods}, 1, None)
+    service.play.return_value = SimpleNamespace(order_id=42, face=15, target=20, bonuses=mods, code="baths",
+                                               won=True, size=1, personal=0, business=5, rolled_at=START,
+                                               item="bathtub", asset_id=13, id=9, boost_until=START)
+    panel = (await personal_menu(bot, Agenda(True, diagnostics=Diagnostics(False, 2, 1, 1, 0, 0, 0)), locale))["view"]
+
+    async def select(view, value, *, immediate=False):
+        picker = next(item for item in view.children if isinstance(item, discord.ui.Select))
+        picker._values = [value]
+        request = panel_click(bot)
+        request.locale = locale
+        assert await view.interaction_check(request)
+        await picker.callback(request)
+        return updated_panel(request, immediate=immediate)
+
+    async def open_card(view, key):
+        click = await press(bot, view, message(locale, key), locale=locale)
+        return updated_panel(click)
+
+    await select(panel,"jobs")
+    listing = await open_card(panel, "dice.title")
+    card = await select(listing["view"], "42")
+    assert "40%" in card["embed"].description
+    result = await open_card(card["view"], "dice.roll")
+    assert "22" in result["embed"].description and "+5" in result["embed"].description
+    assert "20%" in card["embed"].description and "🏆" in result["embed"].description
+    button(result["view"], message(locale, "dice.share"))
+    shop = await open_card(listing["view"], "dice.shop")
+    assert "65 ₵" in shop["embed"].description and "220 ₵" not in shop["embed"].description
+    preview = await select(shop["view"], "0", immediate=True)
+    service.buy.return_value = SimpleNamespace(asset_id=89)
+    bought = await open_card(preview["view"], "ui.confirm")
+    assert "#89" in bought["embed"].description
+    service.buy.assert_awaited_once()
+    service.play.assert_awaited_once_with(101, 100, 42, 1, "111", mods)
+    vacancies = await open_card(panel, "dice.firms")
+    assert "Studio" in vacancies["embed"].description
+    form = await press(bot, vacancies["view"], message(locale, "dice.post"), locale=locale)
+    assert len(form.response.send_modal.await_args.args[0].inputs) == 3
+    await select(panel, "diagnostics")
+    admin_card = await open_card(panel, "dice.admin")
+    assert any(isinstance(item, discord.ui.UserSelect) for item in admin_card["view"].children)
+    from decimal import Decimal
+    service.monitor.return_value = SimpleNamespace(supply=Decimal(15500), opening=Decimal(15000), issued=600,
+        removed=100, imports=50, citizens=30, mean=Decimal(250), median=Decimal(249), attempts=10, active=2,
+        trophies=2, wages=20, net=15, categories={"3":[10,3,15]}, pairs=0)
+    report = await open_card(admin_card["view"], "dice.monitor")
+    assert "15500" in report["embed"].description and "1.50" in report["embed"].description
+    picker = await select(admin_card["view"], "0")
+    assert len(picker["view"].children[0].options) == 4
+
+
+@pytest.mark.parametrize("locale", [discord.Locale.russian, discord.Locale.american_english])
+async def test_card_uses_profession_then_company_then_office(monkeypatch, locale):
+    from civitas.app.profile import Occupation
+    from civitas.bot import client as client_module
+
+    roles = []
+    real_document = client_module.document
+
+    def capture(loc, kind, number, name, fields, *args, **kwargs):
+        roles.append(fields[2][1])
+        return real_document(loc, kind, number, name, fields, *args, **kwargs)
+
+    monkeypatch.setattr(client_module, "document", capture)
+    profile = AsyncMock()
+    bot = create_bot(citizens_service=AsyncMock(), guild_id=101, profile_service=profile)
+    citizen = Citizen(42, 1, 100, CitizenStatus.VERIFIED, START, START)
+    for companies, judge in (((),False), (("Workshop",),False), (("Workshop",),True)):
+        profile.get_profile.return_value = ProfileDetails(
+            citizen, companies=companies, occupation=Occupation(judge, False, "Грузчик", "Dockworker"))
+        click = interaction(bot, locale=locale)
+        click.user.display_avatar.replace.return_value.read = AsyncMock(side_effect=TimeoutError)
+        await bot.tree.get_command("profile", guild=bot.guild_scope).callback(click)
+        assert click.followup.send.await_args.kwargs["ephemeral"]
+    assert roles == ["Грузчик" if locale == discord.Locale.russian else "Dockworker",
+                     message(locale,"profile.owner"), message(locale,"desk.judge")]

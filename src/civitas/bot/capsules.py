@@ -5,6 +5,7 @@ from functools import partial
 import discord
 
 from .archive_art import capsule_card
+from .history import screen
 from .controls import Actions, Field, Form
 from .localization import command_description, message
 from .responses import send_private_lines as reply
@@ -30,6 +31,7 @@ def add_capsules(group, service, respond, projects):
     async def capsules(interaction: discord.Interaction):
         await shelf(interaction)
 
+    @screen
     async def shelf(click, *, page=1):
         async with respond(click):
             loc = click.locale
@@ -45,6 +47,7 @@ def add_capsules(group, service, respond, projects):
             await reply(click, message(loc, "capsule.info"), *(lines or [message(loc, "capsule.empty")]),
                         title=message(loc, "ui.capsules"), view=view)
 
+    @screen
     async def detail(click, number, *, page=1):
         async with respond(click):
             await display(click, number, page)
@@ -75,6 +78,7 @@ def add_capsules(group, service, respond, projects):
         await reply(click, *lines, title=message(loc, "ui.capsules"), view=view,
                     draw=partial(capsule_card, loc, number, item.elapsed, item.wait_terms, status))
 
+    @screen
     async def choose(click):
         async with respond(click):
             loc = click.locale
@@ -98,7 +102,6 @@ def add_capsules(group, service, respond, projects):
 
                 async def edit(choice):
                     await editor(choice, terms, body)
-                    view.stop()
 
                 view.button("capsule.seal", seal, style=discord.ButtonStyle.success)
                 view.button("paper.edit", edit)

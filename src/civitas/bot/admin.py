@@ -13,15 +13,19 @@ from civitas.app.citizens import CitizenshipAccessError
 from civitas.app.maintenance import MAINTENANCE_REASON_MAX_LENGTH, MaintenanceError
 from civitas.app.presentation import PresentationBinding, PresentationError
 
-from .controls import Actions
+from .history import screen
+from .controls import Actions, Field, Form, confirm_action
+from .court import add_operator_cases
+from .panel import defer_reply, via_menu
 from .menu_forms import form_button
 from .localization import command_description, message
-from .responses import send_private_lines, via_menu
+from .responses import send_private_lines
 from .roles import safe_assignable_role
 
 if TYPE_CHECKING:
     from civitas.app.admin_audit import AdminAuditEntry, AdminAuditService
     from civitas.app.admission import AdmissionService
+    from civitas.app.court_cases import CourtCaseService
     from civitas.app.maintenance import MaintenanceService
     from civitas.app.presentation import PresentationService
 
@@ -84,7 +88,7 @@ def _add_maintenance(admin: app_commands.Group, service: MaintenanceService) -> 
         interaction: discord.Interaction, enabled: bool | None = None,
         reason: app_commands.Range[str, 1, MAINTENANCE_REASON_MAX_LENGTH] | None = None,
     ) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await defer_reply(interaction)
         locale = interaction.locale
         guild_id, user_id = interaction.guild_id, interaction.user.id
         try:
@@ -102,16 +106,35 @@ def _add_maintenance(admin: app_commands.Group, service: MaintenanceService) -> 
 
         key = "admin.maintenance.enabled" if active else "admin.maintenance.disabled"
         parts.append(message(locale, key))
-        await send_private_lines(interaction, *parts)
+        panel = Actions(interaction)
+        toggle = "operator.resume" if active else "operator.pause"
+
+        async def open_form(click):
+            async def review(submission, reason):
+                async def commit(request):
+                    await maintenance.callback(request, enabled=not active, reason=reason)
+
+                prompt = message(submission.locale, toggle + "_check", reason=discord.utils.escape_mentions(
+                    discord.utils.escape_markdown(reason, ignore_links=False),
+                ))
+                await confirm_action(submission, prompt, commit)
+
+            fields = (Field("operator.audit_reason", MAINTENANCE_REASON_MAX_LENGTH),)
+            await click.response.send_modal(Form(click, message(click.locale, toggle), fields, review))
+
+        panel.button(toggle, open_form, style=discord.ButtonStyle.primary if active else discord.ButtonStyle.danger)
+        panel.button("ui.refresh", maintenance.callback)
+        await send_private_lines(interaction, *parts, view=panel)
 
 
 def _add_audit(admin: app_commands.Group, service: AdminAuditService) -> None:
     @admin.command(name="audit", description=command_description("admin.audit"))
     @app_commands.describe(page=command_description("admin.audit.page"))
+    @screen
     async def audit(
         interaction: discord.Interaction, page: app_commands.Range[int, 1, ADMIN_AUDIT_MAX_PAGE] = 1,
     ) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await defer_reply(interaction)
         locale = interaction.locale
         try:
             records = await service.list_recent(interaction.guild_id, interaction.user.id, page=page)
@@ -155,7 +178,7 @@ def _add_admission(admin: app_commands.Group, service: AdmissionService) -> None
     @admission.command(name="add", description=command_description("admin.admission.add"))
     @app_commands.describe(member=command_description("admin.admission.add.member"))
     async def add(interaction: discord.Interaction, member: discord.Member) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await defer_reply(interaction)
         if member.bot or member.guild.id != interaction.guild_id:
             await send_private_lines(interaction, message(interaction.locale, "admin.admission.error.invalid_target"))
             return
@@ -171,7 +194,7 @@ def _add_admission(admin: app_commands.Group, service: AdmissionService) -> None
         interaction: discord.Interaction, reason: app_commands.Range[str, 1, ADMISSION_REASON_MAX_LENGTH],
         member: discord.Member | None = None, user_id: app_commands.Range[str, 1, 20] | None = None,
     ) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await defer_reply(interaction)
         if member is not None and user_id is None:
             target = member.id
         elif member is None and user_id is not None and user_id.isascii() and user_id.isdecimal():
@@ -183,27 +206,41 @@ def _add_admission(admin: app_commands.Group, service: AdmissionService) -> None
 
     @admission.command(name="list", description=command_description("admin.admission.list"))
     @app_commands.describe(page=command_description("admin.admission.list.page"))
-    async def list_allowed(
+    @screen
+    async def list_revoked(
         interaction: discord.Interaction, page: app_commands.Range[int, 1, ADMISSION_MAX_PAGE] = 1,
     ) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await defer_reply(interaction)
         locale = interaction.locale
         try:
-            user_ids = await service.list_allowed(
+            user_ids = await service.list_revoked(
                 interaction.guild_id, interaction.user.id, administrator=interaction.permissions.administrator, page=page,
             )
         except (AdmissionError, CitizenshipAccessError) as error:
             await send_private_lines(interaction, _error_message(locale, error))
             return
         panel = Actions(interaction)
-        panel.pages(list_allowed.callback, page, len(user_ids) == ADMISSION_PAGE_SIZE and page < ADMISSION_MAX_PAGE)
+        panel.pages(list_revoked.callback, page, len(user_ids) == ADMISSION_PAGE_SIZE and page < ADMISSION_MAX_PAGE)
+        form_button(panel, "menu.remove", remove)
         form_button(panel, "menu.add", add)
-        if user_ids:
-            form_button(panel, "menu.remove", remove)
         if not user_ids:
-            await send_private_lines(interaction, message(locale, "admin.admission.list.empty", page=str(page)), view=panel)
+            key = "admin.admission.list.open" if page == 1 else "admin.admission.list.empty"
+            await send_private_lines(interaction, message(locale, key, page=str(page)), view=panel)
             return
 
+        async def restore(click, user_id):
+            async def confirm(request):
+                await defer_reply(request)
+                await _set_admission(request, service, user_id, allowed=True)
+
+            await confirm_action(click, message(click.locale, "admin.admission.restore", user_id=str(user_id)), confirm)
+
+        def label(uid):
+            guild = getattr(interaction, "guild", None)
+            member = guild.get_member(uid) if guild else None
+            return f"{member.display_name[:25]} · {uid}" if member else str(uid)
+
+        panel.select("menu.add", ((uid, label(uid)) for uid in user_ids), restore)
         parts = [message(locale, "admin.admission.list.title", page=str(page))]
         parts.extend(f"<@{user_id}> · `{user_id}`" for user_id in user_ids)
         if len(user_ids) == ADMISSION_PAGE_SIZE and page < ADMISSION_MAX_PAGE and not via_menu(interaction):
@@ -248,8 +285,9 @@ def _add_setup(admin: app_commands.Group, service: PresentationService) -> None:
     setup = app_commands.Group(name="setup", description=command_description("admin.setup"))
 
     @setup.command(name="status", description=command_description("admin.setup.status"))
+    @screen
     async def status(interaction: discord.Interaction) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await defer_reply(interaction)
         locale = interaction.locale
         try:
             settings = await service.status(
@@ -270,7 +308,7 @@ def _add_setup(admin: app_commands.Group, service: PresentationService) -> None:
     )
     @app_commands.choices(kind=[app_commands.Choice(name=name, value=binding.value) for name, binding in _ROLE_BINDINGS.items()])
     async def set_role(interaction: discord.Interaction, kind: app_commands.Choice[str], role: discord.Role | None = None) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await defer_reply(interaction)
         if role is not None and (
             interaction.guild is None or role.guild.id != interaction.guild_id
             or safe_assignable_role(interaction.guild, role.id) is None
@@ -282,7 +320,7 @@ def _add_setup(admin: app_commands.Group, service: PresentationService) -> None:
     @setup.command(name="report_channel", description=command_description("admin.setup.report_channel"))
     @app_commands.describe(channel=command_description("admin.setup.report_channel.channel"))
     async def report_channel(interaction: discord.Interaction, channel: discord.TextChannel | None = None) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
+        await defer_reply(interaction)
         locale = interaction.locale
         if channel is not None:
             bot_member = interaction.guild.me if interaction.guild is not None else None
@@ -303,14 +341,17 @@ def _add_setup(admin: app_commands.Group, service: PresentationService) -> None:
 def add_admin_commands(
     tree: app_commands.CommandTree, *, guild_scope: discord.Object,
     maintenance_service: MaintenanceService | None = None,
+    case_service: CourtCaseService | None = None,
     audit_service: AdminAuditService | None = None,
     admission_service: AdmissionService | None = None,
     presentation_service: PresentationService | None = None,
 ) -> None:
-    if all(service is None for service in (maintenance_service, audit_service, admission_service, presentation_service)):
+    if all(service is None for service in (maintenance_service, audit_service, admission_service, presentation_service, case_service)):
         return
 
     admin = app_commands.Group(name="admin", description=command_description("admin"))
+    if case_service is not None:
+        add_operator_cases(admin, case_service)
     if maintenance_service is not None:
         _add_maintenance(admin, maintenance_service)
     if audit_service is not None:

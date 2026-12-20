@@ -24,7 +24,7 @@ def _sample_report():
         opening_balance=8000, closing_balance=8219, available_cash=8189, cash_reserved=30,
         open_escrow=10, total_income=279, company_fees=150, sales_tax=20, asset_sales=70, asset_resale_tax=4, court_fines=35,
         treasury_issuance=0, other_income=0, total_expenses=60, npc_payouts=30, contract_payouts=30,
-        other_expenses=0, total_issued=250, starter_grants=250, transaction_count=8,
+        other_expenses=0, exchange_issued=50, exchange_removed=10, total_issued=290, starter_grants=250, transaction_count=8,
         settled_orders=1, asset_purchases=1, budget_limit=800,
         budget_articles=(SimpleNamespace(code="state_contracts", cap=250, spent=30, reserved=30),),
         private_evidence="SECRET: private proof, citizen and account IDs",
